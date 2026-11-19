@@ -55,3 +55,22 @@ Items in **Section A** could not be directly verified from static HTML/search re
 
 5. **Approval of `PLAN.md` & Locked Held-Out Split**
    - **Question:** Do you approve the 7-phase plan, the Week-3 (Dec 9) fallback gate, and the locked 6-task stratified held-out split (`seed=20261119`: `wind-diaphragm-shear`, `frame-extension-method`, `division-26-specifications`, `cooling-water-flush-plan`, `fill-compaction-acceptance`, `solar-witness-test-package`)?
+
+---
+
+## C. Phase 1 Deferred Runtime Checks (Need Dataset / Linux VM / API Keys)
+
+Phase 1 (Build Only) built and offline-verified the harness, eval runner, and logging pipeline using local mock tasks, leaving these runtime checks deferred until Linux/Docker + `HF_TOKEN` + `MODEL_PROXY_*` are provisioned:
+
+1. **Exact `paper_score.py` `grade.json` / `test-stdout.txt` Output Schema (Needs Gated HF Dataset)**
+   - `eval/verifier_parser.py` checks standard gate fields (`gate_pass`, `hard_gate_pass`, `all_hard_passed`, `G`, `hard_failed`, item-level `items[].G`) in `grade.json` and `test-stdout.txt`.
+   - Once `HF_TOKEN` is available, inspect `tests/paper_score.py` and one real verifier output on a dev-tune task to confirm exact field names written to `verifier/grade.json` / `verifier/test-stdout.txt`.
+
+2. **Full Container Build, Smoke, MCP & Cancel Check (`kit check --cancel-test --rebuild`) (Needs Linux/WSL2 Docker)**
+   - On Windows, `python -m kit validate` cannot import `d:\ple-kit\kit\build.py` because `kit/build.py` imports POSIX-only `fcntl`; we verified `submission.yaml` directly via official `kit.spec.load()`.
+   - Run full `uv run python -m kit check <entry> --cancel-test --rebuild` on the Linux eval VM once Docker + `MODEL_PROXY_URL`/`MODEL_PROXY_KEY` are configured.
+
+3. **Real 3-Run Baseline Comparison Across Sponsored Models (Needs `VERTEXAI_PROJECT` / API Budget)**
+   - `submission.yaml` currently sets `model_api: google-cloud/claude-opus-5-5` as a provisional placeholder.
+   - Once the Linux VM and Vertex AI proxy are active, run `python -m eval.runner --mode ple --split dev_tune --runs 3` across the candidate models (`claude-opus-5-5`, `gemini-4-argon`, `gemini-3.8-flash`), populate the comparison table, and lock **ONE** `google-cloud/<id>` model for the entry before starting Phase 2 failure analysis.
+

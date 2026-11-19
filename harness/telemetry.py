@@ -1,0 +1,100 @@
+"""Structured, secret-free session telemetry for the PLE agent harness."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import pathlib
+import time
+from typing import Any
+
+TELEMETRY_PREFIX = "[TELEMETRY_SUMMARY] "
+
+
+@dataclasses.dataclass
+class SessionTelemetry:
+    """Tracks turns, tool calls, tokens, retries, compactions, and wall time."""
+
+    model: str
+    harness_mode: str = "baseline"
+    started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
+    turns: int = 0
+    tool_calls_total: int = 0
+    tool_calls_by_name: dict[str, int] = dataclasses.field(default_factory=dict)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    compactions: int = 0
+    retries: int = 0
+    mcp_server_count: int = 0
+    mcp_tool_count: int = 0
+    finish_reason: str = "normal"
+
+    def record_turn(self) -> None:
+        """Increments completed model turn count."""
+        self.turns += 1
+
+    def record_tool_call(self, name: str) -> None:
+        """Records one tool invocation by tool function name."""
+        self.tool_calls_total += 1
+        self.tool_calls_by_name[name] = self.tool_calls_by_name.get(name, 0) + 1
+
+    def record_usage(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+    ) -> None:
+        """Accumulates model token usage reported for one completion call."""
+        self.input_tokens += max(0, int(input_tokens))
+        self.output_tokens += max(0, int(output_tokens))
+        self.cache_read_tokens += max(0, int(cache_read_tokens))
+
+    def record_compaction(self) -> None:
+        """Records a context compaction event."""
+        self.compactions += 1
+
+    def record_retry(self) -> None:
+        """Records a transient model-call retry."""
+        self.retries += 1
+
+    def wall_time_sec(self) -> float:
+        """Returns elapsed session wall time in seconds."""
+        return round(max(0.0, time.monotonic() - self.started_monotonic), 3)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializes telemetry fields without any task prompt or file contents."""
+        return {
+            "model": self.model,
+            "harness_mode": self.harness_mode,
+            "wall_time_sec": self.wall_time_sec(),
+            "turns": self.turns,
+            "tool_calls_total": self.tool_calls_total,
+            "tool_calls_by_name": dict(sorted(self.tool_calls_by_name.items())),
+            "input_tokens": self.input_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.input_tokens + self.output_tokens,
+            "compactions": self.compactions,
+            "retries": self.retries,
+            "mcp_server_count": self.mcp_server_count,
+            "mcp_tool_count": self.mcp_tool_count,
+            "finish_reason": self.finish_reason,
+        }
+
+    def format_log_line(self) -> str:
+        """Formats the structured telemetry line emitted to session.log."""
+        return f"{TELEMETRY_PREFIX}{json.dumps(self.to_dict(), sort_keys=True)}"
+
+    def maybe_write_jsonl(self, path: str | None) -> bool:
+        """Appends telemetry JSONL if `path` is set and writable; safe on read-only FS."""
+        if not path:
+            return False
+        try:
+            target = pathlib.Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(self.to_dict(), sort_keys=True) + "\n")
+            return True
+        except OSError:
+            return False

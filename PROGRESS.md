@@ -32,3 +32,30 @@ Append-only engineering log. After every meaningful step, append an entry with:
   - `HF_TOKEN` and `VERTEXAI_PROJECT` (plus API budget decision) not yet configured.
   - Kaggle authenticated Rules / Pricing / Submission quota tabs could not be scraped without login; recorded in `OPEN_QUESTIONS.md`.
 - **Next step:** Wait for user approval of `PLAN.md`, answers to `OPEN_QUESTIONS.md`, and `"go"` before beginning Phase 1.
+
+---
+
+## 2026-11-19 — Phase 1 (Build Only): Starter Harness, Eval Runner, Logging & Mock Suite
+
+- **Date:** 2026-11-19
+- **Phase:** Phase 1 (Build Only) — Baseline & Eval Infrastructure
+- **What was done:**
+  - Cloned `google-research/ple` into sibling directory `d:\ple-kit` (outside entry repo) at commit `8320f0402fdca9f42476607f72bcfd5271cd50c9`.
+  - Created `pyproject.toml` and synced Python 3.12 dev environment via `uv sync --dev` (`openai==3.26.1`, `websockets==15.0.1`, `pyyaml`, `pytest`, `pytest-asyncio`, `ruff`, `mypy`, `types-pyyaml`).
+  - Built `submission.yaml` + `harness/` starting directly from `sample_submissions/custom-openai`: vendored `harness/taskbridge.py` and `harness/requirements.txt` verbatim, added stdlib-only `harness/telemetry.py` and `harness/hooks.py`, and minimally instrumented `harness/serve.py` for turn/tool/token/retry/compaction/finish telemetry plus Phase 3–5 extension hooks.
+  - Built offline evaluation & logging infrastructure: `eval/splits.py` (enforcing the 6 held-out / 23 dev-tune split + inspection firewall), `eval/pricing.py`, `eval/verifier_parser.py`, `eval/logging_utils.py`, `eval/mock_env.py` (local SSE OpenAI server, MCP server, PLE Protocol v1 WebSocket evaluator, 4 deterministic mock tasks), and `eval/runner.py`.
+  - Built 15 offline unit/integration tests across `tests/test_harness_mock.py`, `tests/test_eval_infra.py`, and `tests/test_fair_play_and_contract.py`.
+  - Appended Section C (Phase 1 deferred runtime checks) to `OPEN_QUESTIONS.md`.
+- **Metrics:**
+  - **Static analysis & spec validation:** `ruff check .` = 0 errors; `mypy .` = 0 errors (13 source files); `kit.spec.load()` = `ok` (`ple-agent-harness`, `google-cloud/claude-opus-5-5`).
+  - **Test suite (`pytest -v`):** **15/15 PASSED** in `37.89s` (covering file tools, direct & >128-tool catalog MCP discovery, bash+edit_file, HTTP 429 retry recovery, Claude `cache_control` vs Argon `reasoning_effort`, mid-stream `cancel`, split firewall, pricing, verifier parsing, CLI runner, fair-play AST check, and LF line endings).
+  - **12-trial offline mock baseline (`python -m eval.runner --mode mock --runs 3 --experiment-id phase1-mock-smoke`):** Mean score `0.8250` (`std = 0.0000`), gate pass rate `75.0%` (`9/12`), mean tokens `886`, mean time `0.23s`, mean tool calls `2.0` (`mock-smoke-hello`: `1.0000`, `mock-mcp-secret`: `1.0000`, `mock-sizing-pass`: `1.0000`, `mock-sizing-gate-fail`: `0.3000` / `0.0%` gate). Zero paid API calls made.
+  - **PLE dry-run (`--mode ple --split dev_tune --runs 3 --dry-run`):** Verified `23` dev-tune tasks × `3` runs planned cleanly and pre-flight blockers reported cleanly.
+- **Decisions and why:**
+  - Kept `d:\ple-kit` outside the entry repository to avoid triggering `kit check`'s `competition_clone` warning and repository size bloat.
+  - Made `eval/pricing.py` rates explicitly `verified=False` placeholders until Kaggle's official Stage 2 list-price table is confirmed (`OPEN_QUESTIONS.md` A.1).
+  - Validated `submission.yaml` via `kit.spec.load()` on Windows (`win32`) because upstream `kit/build.py` imports POSIX-only `fcntl`; full `kit validate` / `kit check` CLI remains queued for the Linux eval host.
+- **Blockers:**
+  - Deferred until Linux/Docker VM + `HF_TOKEN` + `VERTEXAI_PROJECT`/budget are ready: full `kit check --cancel-test --rebuild`, inspecting real `tests/paper_score.py` verifier output schema, and running the 3-run sponsored model bake-off (`claude-opus-5-5`, `gemini-4-argon`, `gemini-3.8-flash`) to lock ONE `model_api` (`OPEN_QUESTIONS.md` Sections B & C).
+- **Next step:** Stop here for Phase 1 (Build Only) and wait for `"go"` (plus infrastructure/budget answers) before executing live PLE baselines or advancing to Phase 2.
+
