@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime
+import json
 import os
 import pathlib
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+from typing import Any
 
 import yaml
 
@@ -21,10 +24,13 @@ from eval.logging_utils import (
     format_summary_markdown,
     write_experiment_summary,
 )
-from eval.mock_env import run_mock_suite
-from eval.pricing import load_pricing
+from eval.mock_env import run_mock_round
+from eval.pricing import ModelPricing, estimate_cost_usd, load_pricing
 from eval.splits import select_split
 from eval.verifier_parser import parse_ple_run_dir
+
+DEFAULT_MAX_COST_USD = 5.0
+EXIT_BUDGET_EXCEEDED = 3
 
 
 def _git_head_short(repo_root: pathlib.Path) -> str:
@@ -129,6 +135,133 @@ def _ple_preflight_issues(
     return issues
 
 
+def format_run_cost_line(
+    run_idx: int,
+    total_runs: int,
+    records: list[TrialRecord],
+    *,
+    cumulative_cost_usd: float,
+    max_cost_usd: float,
+) -> str:
+    """Formats a single-line per-run cost and token usage summary for stdout."""
+    run_cost = sum(float(r.cost_usd or 0.0) for r in records)
+    in_tok = sum(r.input_tokens for r in records)
+    cache_tok = sum(r.cache_read_tokens for r in records)
+    out_tok = sum(r.output_tokens for r in records)
+    return (
+        f"[cost] run {run_idx}/{total_runs}: "
+        f"run=${run_cost:.6f} cumulative=${cumulative_cost_usd:.6f} / cap=${max_cost_usd:.2f} "
+        f"(in={in_tok}, cache={cache_tok}, out={out_tok})"
+    )
+
+
+def estimate_results_json_cost(
+    results_json_path: pathlib.Path,
+    *,
+    default_model: str,
+    pricing: dict[str, ModelPricing],
+) -> float:
+    """Reads partial or completed `results.json` and returns estimated USD cost."""
+    try:
+        raw = json.loads(results_json_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return 0.0
+    if not isinstance(raw, dict):
+        return 0.0
+    model_name = str(raw.get("model") or default_model)
+    tasks = raw.get("tasks")
+    if not isinstance(tasks, list):
+        return 0.0
+    total = 0.0
+    for item in tasks:
+        if not isinstance(item, dict):
+            continue
+        tokens = item.get("tokens")
+        if not isinstance(tokens, dict):
+            continue
+        in_tok = int(tokens.get("input") or 0)
+        cache_tok = int(tokens.get("cache") or 0)
+        out_tok = int(tokens.get("output") or 0)
+        cost, _ = estimate_cost_usd(
+            model_name,
+            in_tok,
+            out_tok,
+            cache_tok,
+            pricing=pricing,
+        )
+        if cost is not None:
+            total += cost
+    return round(total, 6)
+
+
+def _terminate_subprocess_gracefully(proc: subprocess.Popen[Any]) -> None:
+    """Stops a running subprocess, avoiding SIGINT console-group broadcast on Windows."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            proc.send_signal(signal.SIGINT)
+        else:
+            proc.terminate()
+        proc.wait(timeout=10.0)
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5.0)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _run_ple_subprocess_with_budget(
+    cmd: list[str],
+    *,
+    cwd: pathlib.Path,
+    run_out: pathlib.Path,
+    default_model: str,
+    pricing: dict[str, ModelPricing],
+    spent_so_far_usd: float,
+    max_cost_usd: float,
+    poll_sec: float = 5.0,
+) -> tuple[int, bool, float]:
+    """Runs `eval/run.py` while polling `results.json` against `max_cost_usd`."""
+    proc = subprocess.Popen(cmd, cwd=str(cwd))
+    results_path = run_out / "results.json"
+    try:
+        while True:
+            try:
+                returncode = proc.wait(timeout=poll_sec)
+                run_est_cost = estimate_results_json_cost(
+                    results_path,
+                    default_model=default_model,
+                    pricing=pricing,
+                )
+                exceeded = (spent_so_far_usd + run_est_cost) > max_cost_usd
+                return (returncode, exceeded, run_est_cost)
+            except subprocess.TimeoutExpired:
+                run_est_cost = estimate_results_json_cost(
+                    results_path,
+                    default_model=default_model,
+                    pricing=pricing,
+                )
+                if (spent_so_far_usd + run_est_cost) > max_cost_usd:
+                    _terminate_subprocess_gracefully(proc)
+                    rc = proc.returncode if proc.returncode is not None else EXIT_BUDGET_EXCEEDED
+                    return (rc, True, run_est_cost)
+    except KeyboardInterrupt:
+        _terminate_subprocess_gracefully(proc)
+        raise
+
+
 def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     entry_dir = pathlib.Path(args.entry).resolve()
     ple_kit_dir = pathlib.Path(args.ple_kit_dir).resolve()
@@ -175,7 +308,8 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     if args.dry_run:
         print(
             f"[dry-run] entry={entry_dir} model={model_api} mode={harness_mode} "
-            f"split={args.split} tasks={len(tasks)} runs={args.runs}"
+            f"split={args.split} tasks={len(tasks)} runs={args.runs} "
+            f"max_cost_usd=${args.max_cost_usd:.2f}"
         )
         for idx, cmd in enumerate(planned_cmds, 1):
             print(f"[dry-run] run {idx}: {' '.join(shlex.quote(c) for c in cmd)}")
@@ -201,18 +335,37 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
         return 2
 
     all_records: list[TrialRecord] = []
+    cumulative_cost_usd = 0.0
+    budget_exceeded = False
     for run_idx, cmd in enumerate(planned_cmds, 1):
+        if cumulative_cost_usd > args.max_cost_usd:
+            budget_exceeded = True
+            print(
+                f"ABORT: Cumulative estimated cost ${cumulative_cost_usd:.6f} exceeded cap "
+                f"${args.max_cost_usd:.2f} before run {run_idx}.",
+                file=sys.stderr,
+            )
+            break
         print(
             f"=== Starting PLE run {run_idx}/{args.runs} ({len(tasks)} tasks) ===",
             flush=True,
         )
-        proc = subprocess.run(cmd, cwd=str(ple_kit_dir))
-        if proc.returncode != 0:
+        run_out = pathlib.Path(cmd[cmd.index("--out") + 1])
+        returncode, exceeded, run_est_cost = _run_ple_subprocess_with_budget(
+            cmd,
+            cwd=ple_kit_dir,
+            run_out=run_out,
+            default_model=model_api,
+            pricing=pricing,
+            spent_so_far_usd=cumulative_cost_usd,
+            max_cost_usd=args.max_cost_usd,
+            poll_sec=args.budget_poll_sec,
+        )
+        if returncode != 0 and not exceeded:
             print(
-                f"eval/run.py exited with status {proc.returncode} on run {run_idx}",
+                f"eval/run.py exited with status {returncode} on run {run_idx}",
                 file=sys.stderr,
             )
-        run_out = pathlib.Path(cmd[cmd.index("--out") + 1])
         if (run_out / "results.json").is_file():
             records = parse_ple_run_dir(
                 run_out,
@@ -226,15 +379,45 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
             for rec in records:
                 append_trial_jsonl(log_dir, rec)
             all_records.extend(records)
+            run_cost = sum(float(r.cost_usd or 0.0) for r in records)
+            cumulative_cost_usd = round(cumulative_cost_usd + run_cost, 6)
+            print(
+                format_run_cost_line(
+                    run_idx,
+                    args.runs,
+                    records,
+                    cumulative_cost_usd=cumulative_cost_usd,
+                    max_cost_usd=args.max_cost_usd,
+                ),
+                flush=True,
+            )
+        else:
+            cumulative_cost_usd = round(cumulative_cost_usd + run_est_cost, 6)
+            print(
+                f"[cost] run {run_idx}/{args.runs}: run=${run_est_cost:.6f} "
+                f"cumulative=${cumulative_cost_usd:.6f} / cap=${args.max_cost_usd:.2f} "
+                "(no results.json)",
+                flush=True,
+            )
 
-    if not all_records:
+        if exceeded or cumulative_cost_usd > args.max_cost_usd:
+            budget_exceeded = True
+            print(
+                f"ABORT: Estimated cost ${cumulative_cost_usd:.6f} exceeded cap "
+                f"${args.max_cost_usd:.2f} during run {run_idx}.",
+                file=sys.stderr,
+            )
+            break
+
+    if all_records:
+        json_path, md_path = write_experiment_summary(log_dir, all_records)
+        print(format_summary_markdown(aggregate_trials(all_records)))
+        print(f"Logs written to {json_path} and {md_path}")
+    elif not budget_exceeded:
         print("No trial results were produced.", file=sys.stderr)
         return 1
 
-    json_path, md_path = write_experiment_summary(log_dir, all_records)
-    print(format_summary_markdown(aggregate_trials(all_records)))
-    print(f"Logs written to {json_path} and {md_path}")
-    return 0
+    return EXIT_BUDGET_EXCEEDED if budget_exceeded else 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -304,6 +487,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate entry & print planned PLE run commands without calling Docker or APIs.",
     )
+    ap.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=DEFAULT_MAX_COST_USD,
+        help="Abort evaluation if cumulative estimated cost exceeds this USD cap (default: 5.0).",
+    )
+    ap.add_argument(
+        "--budget-poll-sec",
+        type=float,
+        default=5.0,
+        help="Seconds between live PLE results.json budget watchdog checks (default: 5.0).",
+    )
     return ap
 
 
@@ -313,6 +508,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.runs < 1:
         print("--runs must be >= 1", file=sys.stderr)
         return 2
+    if args.max_cost_usd <= 0:
+        print("--max-cost-usd must be > 0", file=sys.stderr)
+        return 2
+    if args.budget_poll_sec <= 0:
+        print("--budget-poll-sec must be > 0", file=sys.stderr)
+        return 2
 
     repo_root = pathlib.Path(args.entry).resolve()
     if args.mode == "ple":
@@ -320,23 +521,53 @@ def main(argv: list[str] | None = None) -> int:
 
     task_ids = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
     git_commit = _git_head_short(repo_root)
-    records = asyncio.run(
-        run_mock_suite(
-            repo_root,
-            task_ids=task_ids,
-            runs=args.runs,
-            experiment_id=args.experiment_id,
-            phase=args.phase,
-            git_commit=git_commit,
-        )
-    )
+    pricing = load_pricing(pathlib.Path(args.pricing_file) if args.pricing_file else None)
     log_dir = pathlib.Path(args.out_dir).resolve() / args.experiment_id
-    for rec in records:
-        append_trial_jsonl(log_dir, rec)
-    json_path, md_path = write_experiment_summary(log_dir, records)
-    print(format_summary_markdown(aggregate_trials(records)))
-    print(f"Logs written to {json_path} and {md_path}")
-    return 0
+    all_records: list[TrialRecord] = []
+    cumulative_cost_usd = 0.0
+    budget_exceeded = False
+
+    for run_idx in range(1, args.runs + 1):
+        round_records, run_cost_usd, exceeded = asyncio.run(
+            run_mock_round(
+                repo_root,
+                task_ids=task_ids,
+                run_idx=run_idx,
+                experiment_id=args.experiment_id,
+                phase=args.phase,
+                git_commit=git_commit,
+                pricing=pricing,
+                max_cost_usd=args.max_cost_usd,
+                spent_so_far_usd=cumulative_cost_usd,
+                on_record=lambda rec: append_trial_jsonl(log_dir, rec),
+            )
+        )
+        all_records.extend(round_records)
+        cumulative_cost_usd = round(cumulative_cost_usd + run_cost_usd, 6)
+        print(
+            format_run_cost_line(
+                run_idx,
+                args.runs,
+                round_records,
+                cumulative_cost_usd=cumulative_cost_usd,
+                max_cost_usd=args.max_cost_usd,
+            ),
+            flush=True,
+        )
+        if exceeded or cumulative_cost_usd > args.max_cost_usd:
+            budget_exceeded = True
+            print(
+                f"ABORT: Estimated cost ${cumulative_cost_usd:.6f} exceeded cap "
+                f"${args.max_cost_usd:.2f} during mock run {run_idx}.",
+                file=sys.stderr,
+            )
+            break
+
+    if all_records:
+        json_path, md_path = write_experiment_summary(log_dir, all_records)
+        print(format_summary_markdown(aggregate_trials(all_records)))
+        print(f"Logs written to {json_path} and {md_path}")
+    return EXIT_BUDGET_EXCEEDED if budget_exceeded else 0
 
 
 if __name__ == "__main__":

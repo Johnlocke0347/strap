@@ -27,7 +27,7 @@ from typing import Any
 import websockets
 
 from eval.logging_utils import TrialRecord, utc_now_iso
-from eval.pricing import estimate_cost_usd
+from eval.pricing import ModelPricing, estimate_cost_usd
 from eval.verifier_parser import parse_telemetry_from_transcript
 
 
@@ -945,6 +945,157 @@ MOCK_TASKS: dict[str, MockTaskSpec] = {
 }
 
 
+async def run_mock_round(
+    repo_root: pathlib.Path,
+    *,
+    task_ids: list[str] | None = None,
+    run_idx: int = 1,
+    experiment_id: str = "mock-smoke",
+    phase: str = "phase1-baseline",
+    git_commit: str = "HEAD",
+    pricing: dict[str, ModelPricing] | None = None,
+    max_cost_usd: float | None = None,
+    spent_so_far_usd: float = 0.0,
+    on_record: Callable[[TrialRecord], Any] | None = None,
+) -> tuple[list[TrialRecord], float, bool]:
+    """Runs one repetition of mock tasks through `harness/serve.py`.
+
+    Returns `(records, run_cost_usd, budget_exceeded)`. Stops early before the next
+    task if `spent_so_far_usd + run_cost_usd` exceeds `max_cost_usd`.
+    """
+    selected = task_ids or list(MOCK_TASKS.keys())
+    for tid in selected:
+        if tid not in MOCK_TASKS:
+            raise ValueError(f"Unknown mock task {tid!r}; available: {sorted(MOCK_TASKS)}")
+
+    records: list[TrialRecord] = []
+    run_cost_usd = 0.0
+    if max_cost_usd is not None and spent_so_far_usd > max_cost_usd:
+        return (records, 0.0, True)
+
+    for tid in selected:
+        spec = MOCK_TASKS[tid]
+        secret_word = f"MOCK-{secrets.token_hex(4).upper()}"
+        with tempfile.TemporaryDirectory(prefix=f"ple-mock-{tid}-") as tmp:
+            workdir = pathlib.Path(tmp)
+            for rel, content in spec.initial_files.items():
+                target = workdir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+
+            async with MockOpenAIServer(spec.make_responder(secret_word)) as oai:
+                mcp_cm: contextlib.AbstractAsyncContextManager[MockMCPServer | None]
+                if spec.mcp_mode == "small":
+                    tools = [
+                        {
+                            "name": "secret_word",
+                            "description": "Returns the secret word.",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ]
+
+                    def _secret_handler(
+                        _args: dict[str, Any],
+                        word: str = secret_word,
+                    ) -> str:
+                        return word
+
+                    mcp_cm = MockMCPServer(tools, {"secret_word": _secret_handler})
+                else:
+                    mcp_cm = contextlib.nullcontext(None)
+
+                async with mcp_cm as mcp:
+                    mcp_servers = (
+                        [
+                            {
+                                "name": "apps",
+                                "url": mcp.url,
+                                "transport": "streamable-http",
+                            }
+                        ]
+                        if mcp is not None
+                        else []
+                    )
+                    async with start_harness_subprocess(
+                        repo_root,
+                        model_name="mock-model",
+                        base_url=oai.base_url,
+                    ) as (ws_url, _port):
+                        evaluator = MockEvaluator()
+                        outcome = await evaluator.run_session(
+                            ws_url,
+                            instruction=spec.instruction,
+                            workdir=workdir,
+                            mcp_servers=mcp_servers,
+                        )
+            score, gate_pass = spec.grade(outcome, secret_word)
+            transcript = "\n".join(outcome.logs)
+            telemetry = parse_telemetry_from_transcript(transcript)
+            in_tok = int(telemetry.get("input_tokens") or 0)
+            cache_tok = int(telemetry.get("cache_read_tokens") or 0)
+            out_tok = int(telemetry.get("output_tokens") or 0)
+            if in_tok == 0 and outcome.usage_events:
+                in_tok = sum(int(u.get("input_tokens") or 0) for u in outcome.usage_events)
+                cache_tok = sum(
+                    int(u.get("cache_read_tokens") or 0) for u in outcome.usage_events
+                )
+                out_tok = sum(int(u.get("output_tokens") or 0) for u in outcome.usage_events)
+            cost_usd, estimated = estimate_cost_usd(
+                "mock-model",
+                in_tok,
+                out_tok,
+                cache_tok,
+                pricing=pricing,
+            )
+            rec = TrialRecord(
+                experiment_id=experiment_id,
+                phase=phase,
+                harness_mode="baseline",
+                git_commit=git_commit,
+                model_api="mock/mock-model",
+                task_id=tid,
+                split="mock",
+                run_idx=run_idx,
+                timestamp_utc=utc_now_iso(),
+                score=score,
+                reward=score,
+                measured=True,
+                status="ok" if outcome.ended_type == "done" else outcome.ended_type,
+                gate_pass=gate_pass,
+                input_tokens=in_tok,
+                cache_read_tokens=cache_tok,
+                output_tokens=out_tok,
+                total_tokens=in_tok + out_tok,
+                cost_usd=cost_usd,
+                cost_is_estimated=estimated,
+                wall_time_sec=outcome.wall_time_sec,
+                tool_calls_total=(
+                    None
+                    if telemetry.get("tool_calls_total") is None
+                    else int(telemetry["tool_calls_total"])
+                ),
+                tool_calls_by_name={
+                    str(k): int(v)
+                    for k, v in (telemetry.get("tool_calls_by_name") or {}).items()
+                },
+                turns=None if telemetry.get("turns") is None else int(telemetry["turns"]),
+                compactions=(
+                    None
+                    if telemetry.get("compactions") is None
+                    else int(telemetry["compactions"])
+                ),
+                retries=None if telemetry.get("retries") is None else int(telemetry["retries"]),
+            )
+            records.append(rec)
+            run_cost_usd += float(cost_usd or 0.0)
+            if on_record is not None:
+                on_record(rec)
+            if max_cost_usd is not None and (spent_so_far_usd + run_cost_usd) > max_cost_usd:
+                return (records, round(run_cost_usd, 6), True)
+
+    return (records, round(run_cost_usd, 6), False)
+
+
 async def run_mock_suite(
     repo_root: pathlib.Path,
     *,
@@ -953,122 +1104,19 @@ async def run_mock_suite(
     experiment_id: str = "mock-smoke",
     phase: str = "phase1-baseline",
     git_commit: str = "HEAD",
+    pricing: dict[str, ModelPricing] | None = None,
 ) -> list[TrialRecord]:
     """Runs offline mock tasks for `runs` repetitions through live `harness/serve.py`."""
-    selected = task_ids or list(MOCK_TASKS.keys())
     records: list[TrialRecord] = []
-
-    for tid in selected:
-        if tid not in MOCK_TASKS:
-            raise ValueError(f"Unknown mock task {tid!r}; available: {sorted(MOCK_TASKS)}")
-        spec = MOCK_TASKS[tid]
-        for run_idx in range(1, runs + 1):
-            secret_word = f"MOCK-{secrets.token_hex(4).upper()}"
-            with tempfile.TemporaryDirectory(prefix=f"ple-mock-{tid}-") as tmp:
-                workdir = pathlib.Path(tmp)
-                for rel, content in spec.initial_files.items():
-                    target = workdir / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(content, encoding="utf-8")
-
-                async with MockOpenAIServer(spec.make_responder(secret_word)) as oai:
-                    mcp_cm: contextlib.AbstractAsyncContextManager[MockMCPServer | None]
-                    if spec.mcp_mode == "small":
-                        tools = [
-                            {
-                                "name": "secret_word",
-                                "description": "Returns the secret word.",
-                                "inputSchema": {"type": "object", "properties": {}},
-                            }
-                        ]
-                        def _secret_handler(
-                            _args: dict[str, Any],
-                            word: str = secret_word,
-                        ) -> str:
-                            return word
-
-                        mcp_cm = MockMCPServer(tools, {"secret_word": _secret_handler})
-                    else:
-                        mcp_cm = contextlib.nullcontext(None)
-
-                    async with mcp_cm as mcp:
-                        mcp_servers = (
-                            [
-                                {
-                                    "name": "apps",
-                                    "url": mcp.url,
-                                    "transport": "streamable-http",
-                                }
-                            ]
-                            if mcp is not None
-                            else []
-                        )
-                        async with start_harness_subprocess(
-                            repo_root,
-                            model_name="mock-model",
-                            base_url=oai.base_url,
-                        ) as (ws_url, _port):
-                            evaluator = MockEvaluator()
-                            outcome = await evaluator.run_session(
-                                ws_url,
-                                instruction=spec.instruction,
-                                workdir=workdir,
-                                mcp_servers=mcp_servers,
-                            )
-                score, gate_pass = spec.grade(outcome, secret_word)
-                transcript = "\n".join(outcome.logs)
-                telemetry = parse_telemetry_from_transcript(transcript)
-                in_tok = int(telemetry.get("input_tokens") or 0)
-                cache_tok = int(telemetry.get("cache_read_tokens") or 0)
-                out_tok = int(telemetry.get("output_tokens") or 0)
-                if in_tok == 0 and outcome.usage_events:
-                    in_tok = sum(int(u.get("input_tokens") or 0) for u in outcome.usage_events)
-                    cache_tok = sum(
-                        int(u.get("cache_read_tokens") or 0) for u in outcome.usage_events
-                    )
-                    out_tok = sum(int(u.get("output_tokens") or 0) for u in outcome.usage_events)
-                cost_usd, estimated = estimate_cost_usd("mock-model", in_tok, out_tok, cache_tok)
-                records.append(
-                    TrialRecord(
-                        experiment_id=experiment_id,
-                        phase=phase,
-                        harness_mode="baseline",
-                        git_commit=git_commit,
-                        model_api="mock/mock-model",
-                        task_id=tid,
-                        split="mock",
-                        run_idx=run_idx,
-                        timestamp_utc=utc_now_iso(),
-                        score=score,
-                        reward=score,
-                        measured=True,
-                        status="ok" if outcome.ended_type == "done" else outcome.ended_type,
-                        gate_pass=gate_pass,
-                        input_tokens=in_tok,
-                        cache_read_tokens=cache_tok,
-                        output_tokens=out_tok,
-                        total_tokens=in_tok + out_tok,
-                        cost_usd=cost_usd,
-                        cost_is_estimated=estimated,
-                        wall_time_sec=outcome.wall_time_sec,
-                        tool_calls_total=(
-                            None
-                            if telemetry.get("tool_calls_total") is None
-                            else int(telemetry["tool_calls_total"])
-                        ),
-                        tool_calls_by_name={
-                            str(k): int(v)
-                            for k, v in (telemetry.get("tool_calls_by_name") or {}).items()
-                        },
-                        turns=None if telemetry.get("turns") is None else int(telemetry["turns"]),
-                        compactions=(
-                            None
-                            if telemetry.get("compactions") is None
-                            else int(telemetry["compactions"])
-                        ),
-                        retries=(
-                            None if telemetry.get("retries") is None else int(telemetry["retries"])
-                        ),
-                    )
-                )
+    for run_idx in range(1, runs + 1):
+        round_records, _, _ = await run_mock_round(
+            repo_root,
+            task_ids=task_ids,
+            run_idx=run_idx,
+            experiment_id=experiment_id,
+            phase=phase,
+            git_commit=git_commit,
+            pricing=pricing,
+        )
+        records.extend(round_records)
     return records

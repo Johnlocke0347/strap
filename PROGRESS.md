@@ -59,3 +59,29 @@ Append-only engineering log. After every meaningful step, append an entry with:
   - Deferred until Linux/Docker VM + `HF_TOKEN` + `VERTEXAI_PROJECT`/budget are ready: full `kit check --cancel-test --rebuild`, inspecting real `tests/paper_score.py` verifier output schema, and running the 3-run sponsored model bake-off (`claude-opus-5-5`, `gemini-4-argon`, `gemini-3.8-flash`) to lock ONE `model_api` (`OPEN_QUESTIONS.md` Sections B & C).
 - **Next step:** Stop here for Phase 1 (Build Only) and wait for `"go"` (plus infrastructure/budget answers) before executing live PLE baselines or advancing to Phase 2.
 
+---
+
+## 2026-11-19 — Phase 1b (Build Only): Ubuntu VM Bootstrap, Gemini 3.8 Flash Runbook & $5 Spending Cap
+
+- **Date:** 2026-11-19
+- **Phase:** Phase 1b (Build Only) — VM Setup, Runbook & Spending Guardrail
+- **What was done:**
+  - Created `scripts/setup_vm.sh`: idempotent Ubuntu bootstrap installing Docker Engine, `uv`, Python `3.11` & `3.12`, `harbor==0.20.0 --with websockets`, cloning `google-research/ple` and `$HARNESS_REPO_URL` side-by-side (`~/ple-workspace/{ple,ple-agent-harness}`), syncing both `uv` environments, and running `hf auth login --token "$HF_TOKEN"` using env vars only.
+  - Created `scripts/litellm_aistudio.yaml` and `scripts/start_aistudio_proxy.sh`: local LiteLLM proxy mapping `gemini-3.8-flash` and `gemini-3.8-flash-judge` to `gemini/gemini-3.8-flash` via `GEMINI_API_KEY` + `MODEL_PROXY_KEY`.
+  - Created `RUNBOOK.md`: copy-paste beginner guide from fresh Ubuntu VM setup through `~/ple-local.env`, AI Studio proxy startup, throwaway `local/flash-smoke` branch (`google-cloud/gemini-3.8-flash`), `kit check`, single-task 1-run `data-center-site-model` (`checks`, non-MCP, zero judge cost) with `--max-cost-usd 5.0`, log inspection, and returning to clean `main`.
+  - Implemented `$5.00` default spending cap (`DEFAULT_MAX_COST_USD = 5.0`, `--max-cost-usd`, `--budget-poll-sec`, `EXIT_BUDGET_EXCEEDED = 3`) and per-run `[cost]` stdout summary in `eval/runner.py` (`format_run_cost_line`, `estimate_results_json_cost`, `_run_ple_subprocess_with_budget`, `_terminate_subprocess_gracefully`) and `eval/mock_env.py` (`run_mock_round`).
+  - Documented the 3 local-dev model configuration options vs. `submission.yaml`'s `google-cloud/<id>` contract and AI Studio quota/slug checks in `OPEN_QUESTIONS.md` Section C.4.
+  - Added 4 offline tests in `tests/test_eval_infra.py` and `tests/test_fair_play_and_contract.py` covering mock spending cap abort, non-positive cap validation, live `results.json` watchdog interruption, LF endings across scripts/docs/eval/tests, secret regex scanning, LiteLLM YAML structure, and `bash -n` syntax validation.
+- **Metrics:**
+  - **Static analysis & script syntax:** `ruff check .` = 0 errors; `mypy .` = 0 errors (13 source files); `bash -n scripts/setup_vm.sh scripts/start_aistudio_proxy.sh` = exit `0`.
+  - **Test suite (`pytest -v`):** **19/19 PASSED** in `38.38s`.
+  - **Offline 2-run mock cost smoke (`python -m eval.runner --mode mock --runs 2 --max-cost-usd 5.0 --experiment-id phase1b-mock-cost-check`):** Exited `0`, printed `[cost] run 1/2:` & `[cost] run 2/2:` (`in=3200, cache=1650, out=345` per run; `8` trials, mean score `0.8250`, gate pass `75.0%`). Zero live tasks or paid API calls executed on this PC.
+  - **PLE dry-run (`python -m eval.runner --mode ple --tasks data-center-site-model --runs 1 --max-cost-usd 5.0 --dry-run`):** Exited `0`, printed `max_cost_usd=$5.00` and planned `--no-export` command cleanly.
+- **Decisions and why:**
+  - Used a throwaway git branch (`local/flash-smoke`) + local AI Studio LiteLLM proxy (`scripts/litellm_aistudio.yaml`) in `RUNBOOK.md` rather than switching `main`'s `submission.yaml` to a `gemini/` local-only prefix, keeping `main` clean and ensuring `kit check` exercises the real `google-cloud/<id>` container egress path.
+  - Terminated over-budget child processes with `proc.terminate()` on Windows vs. `SIGINT` on POSIX inside `_terminate_subprocess_gracefully` because Windows `SIGINT` broadcasts to the entire console group.
+- **Blockers:**
+  - Live `kit check` and `data-center-site-model` smoke run wait on the user's Ubuntu VM + `HF_TOKEN` + `GEMINI_API_KEY` + pushed GitHub repo URL.
+- **Next step:** Stop here for Phase 1b and wait for `"go"` before executing live Ubuntu VM verification / Phase 1 model bake-off.
+
+

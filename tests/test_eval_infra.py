@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import sys
 
 import pytest
 
@@ -16,6 +17,10 @@ from eval.logging_utils import (
     write_experiment_summary,
 )
 from eval.pricing import DEFAULT_PRICING, estimate_cost_usd, load_pricing
+from eval.runner import (
+    EXIT_BUDGET_EXCEEDED,
+    _run_ple_subprocess_with_budget,
+)
 from eval.runner import main as runner_main
 from eval.splits import (
     ALL_DEV_TASKS,
@@ -287,3 +292,95 @@ def test_runner_cli_mock_and_ple_dry_run(tmp_path: pathlib.Path) -> None:
         ]
     )
     assert rc_dry == 0
+
+
+def test_runner_mock_cost_printout_and_spending_cap(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verifies per-run [cost] stdout line, invalid cap exit 2, and $ cap abort exit 3."""
+    rc_bad_cap = runner_main(["--mode", "mock", "--max-cost-usd", "0"])
+    assert rc_bad_cap == 2
+
+    pricing_path = tmp_path / "pricing.json"
+    pricing_path.write_text(
+        json.dumps(
+            {
+                "mock-model": {
+                    "input_per_m": 100000.0,
+                    "cache_read_per_m": 0.0,
+                    "output_per_m": 100000.0,
+                    "verified": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_abort = runner_main(
+        [
+            "--mode",
+            "mock",
+            "--tasks",
+            "mock-smoke-hello,mock-sizing-pass",
+            "--runs",
+            "2",
+            "--max-cost-usd",
+            "0.01",
+            "--pricing-file",
+            str(pricing_path),
+            "--experiment-id",
+            "cap-abort-test",
+            "--out-dir",
+            str(tmp_path),
+            "--entry",
+            str(REPO_ROOT),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_abort == EXIT_BUDGET_EXCEEDED
+    assert "[cost] run 1/2:" in captured.out
+    assert "cap=$0.01" in captured.out
+    assert "ABORT: Estimated cost" in captured.err
+
+    trials = load_trials_jsonl(tmp_path / "cap-abort-test" / "trials.jsonl")
+    assert 1 <= len(trials) < 4
+
+
+def test_ple_subprocess_budget_watchdog_aborts_on_results_json(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies live results.json watchdog interrupts eval subprocess once cap is exceeded."""
+    run_out = tmp_path / "ple_run_1"
+    run_out.mkdir(parents=True)
+    fake_eval = tmp_path / "fake_ple_eval.py"
+    fake_eval.write_text(
+        "\n".join(
+            [
+                "import json, pathlib, sys, time",
+                "out = pathlib.Path(sys.argv[1])",
+                "payload = {",
+                '    "model": "google-cloud/claude-opus-5-5",',
+                '    "tasks": [{',
+                '        "id": "data-center-site-model",',
+                '        "tokens": {"input": 2000000, "cache": 0, "output": 200000},',
+                "    }],",
+                "}",
+                '(out / "results.json").write_text(json.dumps(payload), encoding="utf-8")',
+                "time.sleep(30)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    _, exceeded, est_cost = _run_ple_subprocess_with_budget(
+        [sys.executable, str(fake_eval), str(run_out)],
+        cwd=tmp_path,
+        run_out=run_out,
+        default_model="google-cloud/claude-opus-5-5",
+        pricing=DEFAULT_PRICING,
+        spent_so_far_usd=0.0,
+        max_cost_usd=5.0,
+        poll_sec=0.1,
+    )
+    assert exceeded is True
+    assert est_cost > 5.0
