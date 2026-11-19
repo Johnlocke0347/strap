@@ -105,5 +105,25 @@ Append-only engineering log. After every meaningful step, append an entry with:
   - Live Codespace container launch, `kit check`, and `data-center-site-model` smoke run require opening the Codespace with `HF_TOKEN` & `GEMINI_API_KEY` set in GitHub Codespaces Secrets.
 - **Next step:** Stop here (build only) and commit `.devcontainer/devcontainer.json`, `scripts/setup_codespace.sh`, `.gitignore`, `RUNBOOK.md`, tests, and `PROGRESS.md`.
 
+---
+
+## 2026-11-19 — Phase 1b (Build Only): Codespace Yarn APT Fix & Setup Hardening
+
+- **Date:** 2026-11-19
+- **Phase:** Phase 1b (Build Only) — Codespaces Dev Container Fix
+- **What was done:**
+  - Added `.devcontainer/Dockerfile` (`FROM mcr.microsoft.com/devcontainers/python:1-3.12-bookworm`, `RUN rm -f /etc/apt/sources.list.d/yarn.list`) to eliminate the expired Yarn APT GPG key failure (`NO_PUBKEY 62D54FD4003F6525`) that caused `apt-get update` (`exit 100`) to abort `docker-in-docker` feature installation.
+  - Updated `.devcontainer/devcontainer.json` to use `"build": {"dockerfile": "Dockerfile"}` instead of `"image"`, preserving `hostRequirements` (`4` CPUs, `16gb` RAM, `32gb` disk), `features` (`docker-in-docker:2` with `moby: false`, `uv:1`), `secrets` (`HF_TOKEN`, `GEMINI_API_KEY`), `postCreateCommand`, `remoteUser`, and `customizations`.
+  - Hardened `scripts/setup_codespace.sh` with a `fail()` helper and `ERR` trap, idempotent `$HOME/.local/bin` PATH updates in both current shell and `~/.bashrc`, official `uv` installation (`https://astral.sh/uv/install.sh`) if missing, and explicit failure checks on `uv`, `harbor`, `git clone`, `uv sync`, and `hf auth login`.
+  - Updated `tests/test_fair_play_and_contract.py` to check `.devcontainer/Dockerfile` (contents and LF line endings), `devcontainer.json` `"build"` config, and `setup_codespace.sh` hardening + `bash -n` syntax.
+- **Metrics:**
+  - Offline checks (`ruff check .`, `mypy .`, and all 21 `pytest -v` tests) verified on `main` without touching `local/flash-smoke` or running live tasks.
+- **Decisions and why:**
+  - Removed `/etc/apt/sources.list.d/yarn.list` during image build before devcontainer Features execute rather than patching APT keys at runtime, because Yarn is unused by this Python/Docker harness.
+- **Blockers:**
+  - Rebuilding the Codespace after pushing `main` will confirm live Docker-in-Docker feature build cleanly.
+- **Next step:** Push `main` when ready and open a Codespace to run `RUNBOOK.md` Option A (`kit check` + `data-center-site-model`).
+
+
 
 

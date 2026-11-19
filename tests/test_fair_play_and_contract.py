@@ -121,6 +121,7 @@ def _find_working_bash() -> str | None:
 def test_lf_line_endings_on_scripts_and_docs() -> None:
     """Confirms LF line endings on shell scripts, configs, eval modules, and docs."""
     targets = [
+        REPO_ROOT / ".devcontainer" / "Dockerfile",
         REPO_ROOT / ".devcontainer" / "devcontainer.json",
         REPO_ROOT / ".gitignore",
         REPO_ROOT / "RUNBOOK.md",
@@ -178,11 +179,18 @@ def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
 
 
 def test_devcontainer_json_and_codespace_script() -> None:
-    """Validates GitHub Codespaces devcontainer.json and scripts/setup_codespace.sh."""
+    """Validates GitHub Codespaces Dockerfile, devcontainer.json, and setup_codespace.sh."""
     dc_path = REPO_ROOT / ".devcontainer" / "devcontainer.json"
     cfg = json.loads(dc_path.read_text(encoding="utf-8"))
 
-    assert "3.12" in cfg["image"]
+    assert "image" not in cfg
+    assert cfg["build"]["dockerfile"] == "Dockerfile"
+
+    dockerfile_path = REPO_ROOT / ".devcontainer" / "Dockerfile"
+    dockerfile_text = dockerfile_path.read_text(encoding="utf-8")
+    assert "FROM mcr.microsoft.com/devcontainers/python:1-3.12-bookworm" in dockerfile_text
+    assert "rm -f /etc/apt/sources.list.d/yarn.list" in dockerfile_text
+
     assert cfg["hostRequirements"]["cpus"] == 4
     assert cfg["hostRequirements"]["memory"] == "16gb"
 
@@ -200,6 +208,10 @@ def test_devcontainer_json_and_codespace_script() -> None:
     cs_sh = REPO_ROOT / "scripts" / "setup_codespace.sh"
     cs_text = cs_sh.read_text(encoding="utf-8")
     assert "set -euo pipefail" in cs_text
+    assert "fail()" in cs_text
+    assert "https://astral.sh/uv/install.sh" in cs_text
+    assert ".bashrc" in cs_text
+    assert "$HOME/.local/bin" in cs_text
     assert "harbor==0.20.0" in cs_text
     assert "google-research/ple" in cs_text
     assert "HF_TOKEN" in cs_text
