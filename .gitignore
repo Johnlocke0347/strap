@@ -1,0 +1,27 @@
+# Secrets and local environment files (never commit API keys or tokens)
+.env
+*.env
+local.env
+
+# Runtime logs, evaluation run scratch, and caches
+logs/*
+!logs/.gitkeep
+runs/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+Thumbs.db
+
+# Raw datasets, model weights, and external kit checkouts
+tasks/
+*.pt
+*.safetensors
+*.ckpt
+
+# CRITICAL: Do NOT ignore artifacts/!
+# Per google-research/ple/docs/artifacts.md, `kit check` refuses a repository
+# whose .gitignore ignores the artifacts/ directory.
