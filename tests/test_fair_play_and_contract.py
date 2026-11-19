@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import pathlib
 import re
 import shutil
@@ -99,9 +100,29 @@ def test_official_kit_validate_passes() -> None:
         assert "ok: ple-agent-harness" in proc.stdout
 
 
+def _find_working_bash() -> str | None:
+    """Returns a bash executable that can run scripts (filtering out unconfigured WSL shims)."""
+    candidates = [
+        p
+        for p in (
+            shutil.which("bash"),
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Users\ZAT\AppData\Local\hermes\git\bin\bash.exe",
+        )
+        if p and pathlib.Path(p).is_file()
+    ]
+    for candidate in candidates:
+        probe = subprocess.run([candidate, "-c", "true"], capture_output=True)
+        if probe.returncode == 0:
+            return candidate
+    return None
+
+
 def test_lf_line_endings_on_scripts_and_docs() -> None:
-    """Confirms LF line endings on shell scripts, YAML configs, eval modules, and docs."""
+    """Confirms LF line endings on shell scripts, configs, eval modules, and docs."""
     targets = [
+        REPO_ROOT / ".devcontainer" / "devcontainer.json",
+        REPO_ROOT / ".gitignore",
         REPO_ROOT / "RUNBOOK.md",
         REPO_ROOT / "PLAN.md",
         REPO_ROOT / "OPEN_QUESTIONS.md",
@@ -146,22 +167,7 @@ def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
     assert "google-research/ple" in setup_text
     assert "HARNESS_REPO_URL" in setup_text
 
-    bash_candidates = [
-        p
-        for p in (
-            shutil.which("bash"),
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Users\ZAT\AppData\Local\hermes\git\bin\bash.exe",
-        )
-        if p and pathlib.Path(p).is_file()
-    ]
-    working_bash: str | None = None
-    for candidate in bash_candidates:
-        probe = subprocess.run([candidate, "-c", "true"], capture_output=True)
-        if probe.returncode == 0:
-            working_bash = candidate
-            break
-
+    working_bash = _find_working_bash()
     assert working_bash is not None, "Expected a working bash binary for syntax validation"
     syntax = subprocess.run(
         [working_bash, "-n", str(setup_sh), str(proxy_sh)],
@@ -169,3 +175,98 @@ def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
         text=True,
     )
     assert syntax.returncode == 0, syntax.stderr
+
+
+def test_devcontainer_json_and_codespace_script() -> None:
+    """Validates GitHub Codespaces devcontainer.json and scripts/setup_codespace.sh."""
+    dc_path = REPO_ROOT / ".devcontainer" / "devcontainer.json"
+    cfg = json.loads(dc_path.read_text(encoding="utf-8"))
+
+    assert "3.12" in cfg["image"]
+    assert cfg["hostRequirements"]["cpus"] == 4
+    assert cfg["hostRequirements"]["memory"] == "16gb"
+
+    features = cfg["features"]
+    dind = features["ghcr.io/devcontainers/features/docker-in-docker:2"]
+    assert dind["moby"] is False
+    assert dind["dockerDashComposeVersion"] == "v2"
+    assert "ghcr.io/devcontainers-extra/features/uv:1" in features
+
+    secrets = cfg["secrets"]
+    assert "HF_TOKEN" in secrets
+    assert "GEMINI_API_KEY" in secrets
+    assert cfg["postCreateCommand"] == "bash scripts/setup_codespace.sh"
+
+    cs_sh = REPO_ROOT / "scripts" / "setup_codespace.sh"
+    cs_text = cs_sh.read_text(encoding="utf-8")
+    assert "set -euo pipefail" in cs_text
+    assert "harbor==0.20.0" in cs_text
+    assert "google-research/ple" in cs_text
+    assert "HF_TOKEN" in cs_text
+    assert "GEMINI_API_KEY" in cs_text
+    for pat in SECRET_PATTERNS:
+        assert not pat.search(cs_text)
+
+    runbook_text = (REPO_ROOT / "RUNBOOK.md").read_text(encoding="utf-8")
+    for pat in SECRET_PATTERNS:
+        assert not pat.search(runbook_text)
+
+    working_bash = _find_working_bash()
+    assert working_bash is not None, "Expected a working bash binary for syntax validation"
+    syntax = subprocess.run(
+        [working_bash, "-n", str(cs_sh)],
+        capture_output=True,
+        text=True,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_gitignore_blocks_datasets_keys_logs_but_allows_artifacts() -> None:
+    """Confirms .gitignore excludes secrets/datasets/logs while preserving artifacts/."""
+    should_ignore = [
+        ".env",
+        ".env.local",
+        "local.env",
+        "my.env",
+        "cert.pem",
+        "private.key",
+        "service_credentials.json",
+        "client_secret.json",
+        ".secrets/token",
+        "logs/test.log",
+        "debug.log",
+        "runs/r1/results.json",
+        "jobs/j1/log.txt",
+        "tasks/t1/data.pdf",
+        "datasets/d1/file.csv",
+        "data/raw.bin",
+        ".huggingface/token",
+        "ple/eval/run.py",
+        "ple-kit/kit/check.py",
+        "weights.pt",
+        "model.safetensors",
+    ]
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "check-ignore", "-z", "--stdin"],
+        input=("\0".join(should_ignore) + "\0").encode("utf-8"),
+        capture_output=True,
+    )
+    assert proc.returncode in (0, 1)
+    ignored = {p for p in proc.stdout.decode("utf-8").split("\0") if p}
+    missing = set(should_ignore) - ignored
+    assert ignored == set(should_ignore), f"Unignored sensitive paths: {missing}"
+
+    must_allow = [
+        "logs/.gitkeep",
+        "artifacts",
+        "artifacts/data-center-site-model/model.ifc",
+        "artifacts/task/run.log",
+    ]
+    proc_allow = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "check-ignore", "-z", "--stdin"],
+        input=("\0".join(must_allow) + "\0").encode("utf-8"),
+        capture_output=True,
+    )
+    assert proc_allow.returncode in (0, 1)
+    wrongly_ignored = {p for p in proc_allow.stdout.decode("utf-8").split("\0") if p}
+    assert not wrongly_ignored, f"Must not ignore artifacts or .gitkeep: {wrongly_ignored}"

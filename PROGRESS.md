@@ -84,4 +84,26 @@ Append-only engineering log. After every meaningful step, append an entry with:
   - Live `kit check` and `data-center-site-model` smoke run wait on the user's Ubuntu VM + `HF_TOKEN` + `GEMINI_API_KEY` + pushed GitHub repo URL.
 - **Next step:** Stop here for Phase 1b and wait for `"go"` before executing live Ubuntu VM verification / Phase 1 model bake-off.
 
+---
+
+## 2026-11-19 — Phase 1b (Build Only): GitHub Codespaces Support & Hardened `.gitignore`
+
+- **Date:** 2026-11-19
+- **Phase:** Phase 1b (Build Only) — GitHub Codespaces Support
+- **What was done:**
+  - Created `.devcontainer/devcontainer.json` with Python `3.12` (`mcr.microsoft.com/devcontainers/python:1-3.12-bookworm`), official Docker CE Docker-in-Docker (`ghcr.io/devcontainers/features/docker-in-docker:2` with `"moby": false`, `"dockerDashComposeVersion": "v2"`), `uv` feature (`ghcr.io/devcontainers-extra/features/uv:1`), `hostRequirements` (`4` CPUs, `16gb` RAM, `32gb` storage), Codespaces `secrets` metadata (`HF_TOKEN`, `GEMINI_API_KEY`), and `postCreateCommand: "bash scripts/setup_codespace.sh"`.
+  - Created `scripts/setup_codespace.sh` (idempotent setup installing `jq`, Python `3.11` & `3.12`, `harbor==0.20.0 --with websockets`, cloning `google-research/ple` outside the harness repo at `~/ple-workspace/ple`, syncing both `uv` environments, and authenticating `hf` when `$HF_TOKEN` is injected via Codespaces Secrets).
+  - Hardened `.gitignore` against secrets/keys (`.env`, `.env.*`, `*.env`, `local.env`, `*.pem`, `*.key`, `*credentials*.json`, `*secret*.json`, `application_default_credentials.json`, `.secrets/`), logs (`logs/*`, `!logs/.gitkeep`, `*.log`, `runs/`, `jobs/`), and datasets/caches/weights (`tasks/`, `datasets/`, `data/`, `.cache/`, `.huggingface/`, `hf_cache/`, `ple/`, `ple-kit/`, `*.parquet`, `*.arrow`, `*.pt`, `*.safetensors`, `*.ckpt`), while preserving `!artifacts/` and `!artifacts/**`.
+  - Updated `RUNBOOK.md` with **Option A — GitHub Codespaces (Recommended)** covering Codespaces Secrets (`HF_TOKEN`, `GEMINI_API_KEY`), creating a 4-core/16 GB Codespace, running `scripts/setup_codespace.sh`, launching the AI Studio proxy with `/tmp/ple-proxy.env`, running `kit check`, running `data-center-site-model` (`--runs 1 --max-cost-usd 5.0`), inspecting logs, and returning to `main` (while retaining standalone Ubuntu VM steps under **Option B**).
+  - Added `test_devcontainer_json_and_codespace_script` and `test_gitignore_blocks_datasets_keys_logs_but_allows_artifacts` plus LF checks in `tests/test_fair_play_and_contract.py`.
+- **Metrics:**
+  - **Static analysis & contract suite:** `ruff check .` = 0 errors; `mypy .` = 0 errors (13 source files); `pytest tests/test_fair_play_and_contract.py -v` = `7/7 PASSED` in `1.21s` (including strict JSON parse, `bash -n`, LF endings, secret scan, and `git check-ignore` checks). Zero real tasks or paid API calls executed.
+- **Decisions and why:**
+  - Set `"moby": false` on `docker-in-docker:2` because `ple`'s `kit/stack.py` uses Docker Engine `com.docker.network.bridge.gateway_mode_ipv4=isolated` and requires Docker CE behavior.
+  - Stored `google-research/ple` in `~/ple-workspace/ple` outside `/workspaces/strap` so `kit check` does not trigger nested competition-clone warnings, and used `!artifacts/` + `!artifacts/**` at the end of `.gitignore` so `kit check` never rejects deliverables under `artifacts/`.
+- **Blockers:**
+  - Live Codespace container launch, `kit check`, and `data-center-site-model` smoke run require opening the Codespace with `HF_TOKEN` & `GEMINI_API_KEY` set in GitHub Codespaces Secrets.
+- **Next step:** Stop here (build only) and commit `.devcontainer/devcontainer.json`, `scripts/setup_codespace.sh`, `.gitignore`, `RUNBOOK.md`, tests, and `PROGRESS.md`.
+
+
 

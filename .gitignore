@@ -1,12 +1,21 @@
-# Secrets and local environment files (never commit API keys or tokens)
+# Secrets and keys (never commit API keys, tokens, or credential files)
 .env
+.env.*
 *.env
 local.env
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+application_default_credentials.json
+.secrets/
 
-# Runtime logs, evaluation run scratch, and caches
+# Runtime logs, evaluation runs, and Python/editor caches
 logs/*
 !logs/.gitkeep
+*.log
 runs/
+jobs/
 __pycache__/
 *.py[cod]
 .venv/
@@ -16,12 +25,23 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Raw datasets, model weights, and external kit checkouts
+# Datasets, caches, weights, and external kit checkouts
 tasks/
+datasets/
+data/
+.cache/
+.huggingface/
+hf_cache/
+ple/
+ple-kit/
+*.parquet
+*.arrow
 *.pt
 *.safetensors
 *.ckpt
 
-# CRITICAL: Do NOT ignore artifacts/!
+# CRITICAL: Do NOT ignore artifacts/ or files inside it!
 # Per google-research/ple/docs/artifacts.md, `kit check` refuses a repository
-# whose .gitignore ignores the artifacts/ directory.
+# whose .gitignore ignores artifacts/ or any deliverable inside artifacts/.
+!artifacts/
+!artifacts/**
