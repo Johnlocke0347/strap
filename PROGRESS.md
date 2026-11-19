@@ -124,6 +124,27 @@ Append-only engineering log. After every meaningful step, append an entry with:
   - Rebuilding the Codespace after pushing `main` will confirm live Docker-in-Docker feature build cleanly.
 - **Next step:** Push `main` when ready and open a Codespace to run `RUNBOOK.md` Option A (`kit check` + `data-center-site-model`).
 
+---
+
+## 2026-11-19 — Phase 1b (Build Only): OpenRouter + Gemini Fallback Proxy & Codespace Runner Fixes
+
+- **Date:** 2026-11-19
+- **Phase:** Phase 1b (Build Only) — Dev Proxy & Runner Fixes
+- **What was done:**
+  - Updated `scripts/litellm_aistudio.yaml`: routed `gemini-3.8-flash` and `gemini-3.8-flash-judge` primarily to OpenRouter's free tool-calling model (`openrouter/qwen/qwen3-coder:free` via `os.environ/OPENROUTER_API_KEY`) with `router_settings.fallbacks` / `context_window_fallbacks` to `gemini-fallback` (`gemini/gemini-2.5-flash` via `os.environ/GEMINI_API_KEY`), `num_retries: 4`, and `request_timeout: 180`.
+  - Updated `scripts/start_aistudio_proxy.sh` to strip whitespace/newlines (`tr -d '[:space:]'`) from `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, and `MODEL_PROXY_KEY` at startup, and exit `1` cleanly when neither provider key is set.
+  - Added `OPENROUTER_API_KEY` to `.devcontainer/devcontainer.json` `secrets` metadata.
+  - Updated `eval/runner.py`: added `detect_ple_kit_dir` (`PLE_KIT_DIR` override -> `/workspaces/ple-kit` -> `~/ple-workspace/ple` -> `../ple-kit`), stripped `VIRTUAL_ENV` via `_ple_subprocess_env` while always running `eval/run.py` (and POSIX `kit validate`) with `cwd=str(ple_kit_dir)`, and added `resolve_ple_run_out_root` so raw `eval/run.py` `--out` paths always stay outside the submission repository (defaulting to `~/.cache/plebench/runs` when `--out-dir` lies inside the repo).
+  - Updated `RUNBOOK.md`, `tests/test_fair_play_and_contract.py`, and `tests/test_eval_infra.py` (adding priority, `VIRTUAL_ENV`-strip/`cwd`, external `--out`, and missing-key proxy tests).
+- **Metrics:**
+  - Verified offline via `ruff check .`, `mypy .`, full `pytest -v`, and `eval.runner --mode ple --tasks data-center-site-model --runs 1 --dry-run` on `main` (build only; zero live runs or API calls).
+- **Decisions and why:**
+  - Stripped `VIRTUAL_ENV` before `uv run` in `eval/runner.py` and placed raw `eval/run.py` `--out` directories outside `entry_dir` while preserving summary/JSONL logs under `logs/<experiment-id>/`, fixing both `No module named kit` and `eval/run.py` `--out ... is inside the submission` errors in Codespaces.
+- **Blockers:**
+  - Live proxy & `data-center-site-model` smoke run remain queued for Codespaces / Linux VM with user secrets.
+- **Next step:** Push `main` and follow `RUNBOOK.md` Option A inside Codespaces.
+
+
 
 
 

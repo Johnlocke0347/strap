@@ -1,11 +1,11 @@
 # Local & Codespaces Smoke-Test Runbook (Phase 1b)
 
-Step-by-step instructions to verify the harness with `kit check` and run **one** `dev_tune` task (`data-center-site-model`, programmatic `checks`, non-MCP, zero LLM judge cost) for **one** run via the free **Google AI Studio (`gemini-3.8-flash`)** route under the `$5.00` spending cap.
+Step-by-step instructions to verify the harness with `kit check` and run **one** `dev_tune` task (`data-center-site-model`, programmatic `checks`, non-MCP, zero LLM judge cost) for **one** run via the free dev proxy route (**OpenRouter** `openrouter/qwen/qwen3-coder:free` primary with automatic fallback to **Google AI Studio** `gemini/gemini-2.5-flash`) under the `$5.00` spending cap.
 
 > **Important rules before running:**
 > - **Never** commit API keys, tokens, `logs/`, `.huggingface/`, or dataset caches (`tasks/`, `datasets/`) to git.
 > - Only `google-cloud/<id>` models are valid in competition submissions (`submission.yaml`). Both workflows below use a temporary branch `local/flash-smoke` so `main` stays clean.
-> - `eval.runner` defaults to `--max-cost-usd 5.0` and aborts with exit code `3` if estimated spend exceeds `$5.00`. (With a free AI Studio tier key, actual billing is `$0`, while `eval.runner` still tracks theoretical list-price spend for Pareto analysis.)
+> - `eval.runner` defaults to `--max-cost-usd 5.0` and aborts with exit code `3` if estimated spend exceeds `$5.00`.
 
 ---
 
@@ -18,16 +18,16 @@ Step-by-step instructions to verify the harness with `kit check` and run **one**
 1. **Hugging Face Dataset Access & Token:**
    - Visit [google/physical-engineerings-last-exam](https://huggingface.co/datasets/google/physical-engineerings-last-exam) and accept the dataset access terms.
    - Create a **Read** token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
-2. **Google AI Studio API Key:**
-   - Create an API key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+2. **Free-Tier Model Provider Keys (at least one, ideally both):**
+   - **OpenRouter API Key (Primary):** Create an API key at [openrouter.ai/keys](https://openrouter.ai/keys) (`OPENROUTER_API_KEY`).
+   - **Google AI Studio API Key (Fallback):** Create an API key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) (`GEMINI_API_KEY`).
 3. **Add Encrypted GitHub Codespaces Secrets (NEVER put keys in files):**
    - Go to **GitHub -> Settings -> Codespaces -> Secrets -> New secret**.
-   - Create `HF_TOKEN` (your Hugging Face read token) and grant access to your repository (`Johnlocke0347/strap`).
-   - Create `GEMINI_API_KEY` (your Google AI Studio key) and grant access to your repository (`Johnlocke0347/strap`).
+   - Create `HF_TOKEN`, `OPENROUTER_API_KEY`, and `GEMINI_API_KEY`, and grant access to `Johnlocke0347/strap`.
 
 ### Step A.1 — Launch the Codespace and Verify Setup
 
-1. On GitHub, open your repository (`Johnlocke0347/strap`) -> **Code -> Codespaces -> Create codespace on main**.
+1. On GitHub, open `Johnlocke0347/strap` -> **Code -> Codespaces -> Create codespace on main**.
    - Confirm machine type shows **4 cores / 16 GB RAM** (matching `hostRequirements`).
 2. Once the terminal opens and `postCreateCommand` finishes, verify Docker, setup state, and git clone depth (if shallow, unshallow so `kit check` does not warn):
 
@@ -38,11 +38,13 @@ docker info --format '{{.ServerVersion}} ({{.NCPU}} CPUs, {{.MemTotal}} bytes)'
 git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow || true
 ```
 
-Confirm the summary prints `HF_TOKEN: set (authenticated)` and `GEMINI_API_KEY: set` (without echoing values).
+Confirm the summary prints `HF_TOKEN: set (authenticated)` (and `GEMINI_API_KEY` / `OPENROUTER_API_KEY` injected in env).
 
-### Step A.2 — Start the Local AI Studio Proxy (Terminal 1)
+### Step A.2 — Start the Dev LiteLLM Proxy (Terminal 1)
 
-`HF_TOKEN` and `GEMINI_API_KEY` are already injected into memory by Codespaces Secrets. Generate only an ephemeral local bearer secret (`MODEL_PROXY_KEY`) inside `/tmp/ple-proxy.env` (never inside the repository) and start the proxy:
+`scripts/litellm_aistudio.yaml` routes `gemini-3.8-flash` and `gemini-3.8-flash-judge` primarily to OpenRouter (`openrouter/qwen/qwen3-coder:free`) with automatic fallback to `gemini/gemini-2.5-flash` (`num_retries: 4`, `request_timeout: 180`). `scripts/start_aistudio_proxy.sh` strips whitespace/newlines from `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, and `MODEL_PROXY_KEY` at startup and exits with an error if neither provider key is set.
+
+`HF_TOKEN`, `OPENROUTER_API_KEY`, and `GEMINI_API_KEY` are already in memory from Codespaces Secrets. Generate only an ephemeral local bearer secret (`MODEL_PROXY_KEY`) in `/tmp/ple-proxy.env` (outside the repository) and start the proxy:
 
 ```bash
 printf "MODEL_PROXY_URL=http://localhost:4000\nMODEL_PROXY_KEY=%s\n" "$(openssl rand -hex 24)" > /tmp/ple-proxy.env
@@ -51,7 +53,7 @@ set -a && source /tmp/ple-proxy.env && set +a
 bash scripts/start_aistudio_proxy.sh
 ```
 
-Leave **Terminal 1** running. *(If AI Studio returns an unknown-model error for `gemini/gemini-3.8-flash`, check `OPEN_QUESTIONS.md` Section C.4 for the preview model slug.)*
+Leave **Terminal 1** running.
 
 ### Step A.3 — Verify Proxy & Switch to `local/flash-smoke` (Terminal 2)
 
@@ -81,13 +83,12 @@ Confirm container, model, smoke, MCP, and cancel checks pass. *(Empty `artifacts
 
 ### Step A.5 — Run ONE Tiny Task (`data-center-site-model`) for 1 Run
 
-Run `data-center-site-model` (`dev_tune`, `checks`, non-MCP, zero judge cost) with the `$5.00` spending cap:
+`eval.runner` auto-detects the PLE kit path (`PLE_KIT_DIR`, `/workspaces/ple-kit`, `~/ple-workspace/ple`, or `../ple-kit`), strips `VIRTUAL_ENV` when invoking `uv run` inside the PLE kit directory, and keeps raw `eval/run.py` `--out` directories outside the repository (`~/.cache/plebench/runs/...` by default):
 
 ```bash
 cd "${HARNESS_DIR}"
 uv run python -m eval.runner \
   --mode ple \
-  --ple-kit-dir ~/ple-workspace/ple \
   --tasks data-center-site-model \
   --runs 1 \
   --max-cost-usd 5.0 \
@@ -104,7 +105,7 @@ Expect a per-run cost line like:
 ```bash
 cat "${HARNESS_DIR}/logs/flash-smoke-1/summary.md"
 jq . "${HARNESS_DIR}/logs/flash-smoke-1/trials.jsonl"
-jq . "${HARNESS_DIR}/logs/flash-smoke-1/ple_run_1/results.json"
+jq . ~/.cache/plebench/runs/flash-smoke-1/ple_run_1/results.json
 
 cd "${HARNESS_DIR}"
 git checkout -- submission.yaml
@@ -127,12 +128,12 @@ Exact copy-paste commands if you run on your own fresh **Ubuntu 22.04 / 24.04 VM
 2. **Hugging Face Token & Dataset Terms:**
    - Visit [google/physical-engineerings-last-exam](https://huggingface.co/datasets/google/physical-engineerings-last-exam) and accept the dataset access terms.
    - Create a **Read** token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`).
-3. **Google AI Studio API Key:** Create a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey).
+3. **Free-Tier Provider Keys (at least one, ideally both):**
+   - `OPENROUTER_API_KEY` at [openrouter.ai/keys](https://openrouter.ai/keys) (primary)
+   - `GEMINI_API_KEY` at [aistudio.google.com/apikey](https://aistudio.google.com/apikey) (fallback)
 4. **Harness GitHub Repo URL:** Push this repository to GitHub (`https://github.com/Johnlocke0347/strap.git`).
 
 ### Step B.1 — Bootstrap the Ubuntu VM
-
-Run `scripts/setup_vm.sh` once on the VM. It installs Docker Engine, `uv`, Python `3.11` & `3.12`, `harbor==0.20.0` (with `websockets`), clones `google-research/ple` and your harness repo side-by-side under `~/ple-workspace`, syncs both Python environments, and authenticates `hf`.
 
 ```bash
 export HF_TOKEN="hf_<your_read_token>"
@@ -157,6 +158,7 @@ Store secrets outside the git repository so they can never be committed or stage
 ```bash
 cat > ~/ple-local.env <<EOF
 HF_TOKEN=hf_<your_read_token>
+OPENROUTER_API_KEY=REPLACE_WITH_YOUR_OPENROUTER_KEY
 GEMINI_API_KEY=REPLACE_WITH_YOUR_AI_STUDIO_KEY
 MODEL_PROXY_URL=http://localhost:4000
 MODEL_PROXY_KEY=$(openssl rand -hex 24)
@@ -164,9 +166,7 @@ EOF
 chmod 600 ~/ple-local.env
 ```
 
-### Step B.3 — Start the Local AI Studio Proxy (Terminal 1)
-
-Open **Terminal 1** and start the LiteLLM proxy (`scripts/start_aistudio_proxy.sh` loads `scripts/litellm_aistudio.yaml` and maps `gemini-3.8-flash` and `gemini-3.8-flash-judge` to `gemini/gemini-3.8-flash` using `GEMINI_API_KEY`):
+### Step B.3 — Start the Dev LiteLLM Proxy (Terminal 1)
 
 ```bash
 set -a && source ~/ple-local.env && set +a
@@ -200,7 +200,6 @@ uv run python -m kit check ../ple-agent-harness --env-file ~/ple-local.env --can
 cd ~/ple-workspace/ple-agent-harness
 uv run python -m eval.runner \
   --mode ple \
-  --ple-kit-dir ../ple \
   --tasks data-center-site-model \
   --runs 1 \
   --max-cost-usd 5.0 \
@@ -214,7 +213,7 @@ uv run python -m eval.runner \
 ```bash
 cat ~/ple-workspace/ple-agent-harness/logs/flash-smoke-1/summary.md
 jq . ~/ple-workspace/ple-agent-harness/logs/flash-smoke-1/trials.jsonl
-jq . ~/ple-workspace/ple-agent-harness/logs/flash-smoke-1/ple_run_1/results.json
+jq . ~/.cache/plebench/runs/flash-smoke-1/ple_run_1/results.json
 
 cd ~/ple-workspace/ple-agent-harness
 git checkout -- submission.yaml

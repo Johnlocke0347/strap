@@ -13,6 +13,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import yaml
@@ -70,6 +72,78 @@ def _parse_env_file(path: pathlib.Path | None) -> dict[str, str]:
     return out
 
 
+def detect_ple_kit_dir(
+    entry_dir: pathlib.Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    candidate_roots: Sequence[pathlib.Path] | None = None,
+) -> pathlib.Path:
+    """Resolves PLE kit path from `PLE_KIT_DIR`, Codespaces/VM locations, or `../ple-kit`."""
+    env_map = os.environ if env is None else env
+    override = env_map.get("PLE_KIT_DIR", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser().resolve()
+
+    if candidate_roots is not None:
+        candidates = [pathlib.Path(p).expanduser().resolve() for p in candidate_roots]
+    else:
+        parent = (
+            entry_dir.expanduser().resolve().parent
+            if entry_dir is not None
+            else pathlib.Path(__file__).resolve().parents[2]
+        )
+        candidates = [
+            pathlib.Path("/workspaces/ple-kit"),
+            pathlib.Path.home() / "ple-workspace" / "ple",
+            parent / "ple-kit",
+        ]
+
+    for cand in candidates:
+        resolved = cand.expanduser().resolve()
+        if resolved.is_dir():
+            return resolved
+    return candidates[-1].expanduser().resolve()
+
+
+def _ple_subprocess_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Copies `base_env` with `VIRTUAL_ENV` stripped so `uv run` uses the PLE kit venv."""
+    env_dict = dict(os.environ if base_env is None else base_env)
+    env_dict.pop("VIRTUAL_ENV", None)
+    return env_dict
+
+
+def _is_within_dir(path: pathlib.Path, root: pathlib.Path) -> bool:
+    """Returns True if `path` equals or lies inside `root`."""
+    resolved_path = path.expanduser().resolve()
+    resolved_root = root.expanduser().resolve()
+    return resolved_path == resolved_root or resolved_root in resolved_path.parents
+
+
+def resolve_ple_run_out_root(
+    out_dir: pathlib.Path,
+    entry_dir: pathlib.Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> pathlib.Path:
+    """Returns an `eval/run.py` `--out` root guaranteed to stay outside `entry_dir`."""
+    resolved_entry = entry_dir.expanduser().resolve()
+    resolved_out = out_dir.expanduser().resolve()
+    if not _is_within_dir(resolved_out, resolved_entry):
+        return resolved_out
+
+    env_map = os.environ if env is None else env
+    env_override = env_map.get("PLE_RUN_OUT_DIR", "").strip()
+    if env_override:
+        cand = pathlib.Path(env_override).expanduser().resolve()
+        if not _is_within_dir(cand, resolved_entry):
+            return cand
+
+    home_cache = (pathlib.Path.home() / ".cache" / "plebench" / "runs").resolve()
+    if not _is_within_dir(home_cache, resolved_entry):
+        return home_cache
+    return (pathlib.Path(tempfile.gettempdir()) / "plebench-runs").resolve()
+
+
 def _validate_entry_spec(ple_kit_dir: pathlib.Path, entry_dir: pathlib.Path) -> int:
     """Validates submission.yaml using official kit CLI (POSIX) or kit.spec (Windows)."""
     if sys.platform != "win32" and (ple_kit_dir / "kit" / "__main__.py").is_file():
@@ -85,7 +159,12 @@ def _validate_entry_spec(ple_kit_dir: pathlib.Path, entry_dir: pathlib.Path) -> 
             str(entry_dir),
         ]
         v_proc = subprocess.run(
-            validate_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            validate_cmd,
+            cwd=str(ple_kit_dir),
+            env=_ple_subprocess_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
         )
         print(v_proc.stdout.strip())
         return int(v_proc.returncode)
@@ -232,9 +311,10 @@ def _run_ple_subprocess_with_budget(
     spent_so_far_usd: float,
     max_cost_usd: float,
     poll_sec: float = 5.0,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, bool, float]:
     """Runs `eval/run.py` while polling `results.json` against `max_cost_usd`."""
-    proc = subprocess.Popen(cmd, cwd=str(cwd))
+    proc = subprocess.Popen(cmd, cwd=str(cwd), env=_ple_subprocess_env(env))
     results_path = run_out / "results.json"
     try:
         while True:
@@ -263,8 +343,12 @@ def _run_ple_subprocess_with_budget(
 
 
 def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
-    entry_dir = pathlib.Path(args.entry).resolve()
-    ple_kit_dir = pathlib.Path(args.ple_kit_dir).resolve()
+    entry_dir = pathlib.Path(args.entry).expanduser().resolve()
+    ple_kit_dir = (
+        pathlib.Path(args.ple_kit_dir).expanduser().resolve()
+        if args.ple_kit_dir
+        else detect_ple_kit_dir(entry_dir)
+    )
     _name, model_api, harness_mode = _read_submission_meta(entry_dir)
     pricing = load_pricing(pathlib.Path(args.pricing_file) if args.pricing_file else None)
     git_commit = _git_head_short(repo_root)
@@ -274,7 +358,7 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     else:
         tasks = select_split(args.split)
 
-    env_file = pathlib.Path(args.env_file).resolve() if args.env_file else None
+    env_file = pathlib.Path(args.env_file).expanduser().resolve() if args.env_file else None
     env_values = {**os.environ, **_parse_env_file(env_file)}
     issues = _ple_preflight_issues(ple_kit_dir, model_api, env_values)
 
@@ -282,10 +366,12 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     if v_rc != 0:
         return v_rc
 
-    log_dir = pathlib.Path(args.out_dir).resolve() / args.experiment_id
+    out_dir_resolved = pathlib.Path(args.out_dir).expanduser().resolve()
+    log_dir = out_dir_resolved / args.experiment_id
+    ple_out_root = resolve_ple_run_out_root(out_dir_resolved, entry_dir)
     planned_cmds: list[list[str]] = []
     for run_idx in range(1, args.runs + 1):
-        run_out = log_dir / f"ple_run_{run_idx}"
+        run_out = ple_out_root / args.experiment_id / f"ple_run_{run_idx}"
         cmd = [
             "uv",
             "run",
@@ -307,7 +393,8 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
 
     if args.dry_run:
         print(
-            f"[dry-run] entry={entry_dir} model={model_api} mode={harness_mode} "
+            f"[dry-run] entry={entry_dir} ple_kit_dir={ple_kit_dir} "
+            f"ple_out_root={ple_out_root} model={model_api} mode={harness_mode} "
             f"split={args.split} tasks={len(tasks)} runs={args.runs} "
             f"max_cost_usd=${args.max_cost_usd:.2f}"
         )
@@ -413,6 +500,7 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
         json_path, md_path = write_experiment_summary(log_dir, all_records)
         print(format_summary_markdown(aggregate_trials(all_records)))
         print(f"Logs written to {json_path} and {md_path}")
+        print(f"Raw PLE run outputs written under {ple_out_root / args.experiment_id}")
     elif not budget_exceeded:
         print("No trial results were produced.", file=sys.stderr)
         return 1
@@ -448,8 +536,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--entry", default=".", help="Path to submission entry directory.")
     ap.add_argument(
         "--ple-kit-dir",
-        default=str(pathlib.Path(__file__).resolve().parents[2] / "ple-kit"),
-        help="Path to cloned google-research/ple directory.",
+        default="",
+        help=(
+            "Path to cloned google-research/ple directory "
+            "(auto-detects PLE_KIT_DIR, /workspaces/ple-kit, ~/ple-workspace/ple, ../ple-kit)."
+        ),
     )
     ap.add_argument(
         "--env-file",

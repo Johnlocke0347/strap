@@ -20,8 +20,11 @@
     "HF_TOKEN": {
       "description": "Hugging Face read token for the gated google/physical-engineerings-last-exam dataset (never store in files)"
     },
+    "OPENROUTER_API_KEY": {
+      "description": "OpenRouter API key for primary free tool-calling dev proxy routing (never store in files)"
+    },
     "GEMINI_API_KEY": {
-      "description": "Google AI Studio API key for local zero-cost gemini-3.8-flash proxy testing (never store in files)"
+      "description": "Google AI Studio API key for fallback dev proxy routing (never store in files)"
     }
   },
   "postCreateCommand": "bash scripts/setup_codespace.sh",

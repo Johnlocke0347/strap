@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import sys
 
@@ -20,6 +21,8 @@ from eval.pricing import DEFAULT_PRICING, estimate_cost_usd, load_pricing
 from eval.runner import (
     EXIT_BUDGET_EXCEEDED,
     _run_ple_subprocess_with_budget,
+    detect_ple_kit_dir,
+    resolve_ple_run_out_root,
 )
 from eval.runner import main as runner_main
 from eval.splits import (
@@ -384,3 +387,97 @@ def test_ple_subprocess_budget_watchdog_aborts_on_results_json(
     )
     assert exceeded is True
     assert est_cost > 5.0
+
+
+def test_detect_ple_kit_dir_priority(tmp_path: pathlib.Path) -> None:
+    """Verifies PLE_KIT_DIR env override and candidate_roots fallback priority."""
+    p1 = tmp_path / "missing-kit"
+    p2 = tmp_path / "second-kit"
+    p3 = tmp_path / "third-kit"
+    p2.mkdir()
+    p3.mkdir()
+
+    chosen = detect_ple_kit_dir(env={}, candidate_roots=(p1, p2, p3))
+    assert chosen == p2.resolve()
+
+    override_dir = tmp_path / "custom-kit"
+    chosen_env = detect_ple_kit_dir(
+        env={"PLE_KIT_DIR": str(override_dir)},
+        candidate_roots=(p1, p2, p3),
+    )
+    assert chosen_env == override_dir.resolve()
+
+    fallback = detect_ple_kit_dir(env={}, candidate_roots=(p1, tmp_path / "still-missing"))
+    assert fallback == (tmp_path / "still-missing").resolve()
+
+
+def test_ple_subprocess_strips_virtual_env_and_uses_ple_cwd(tmp_path: pathlib.Path) -> None:
+    """Confirms eval/run.py subprocesses clear VIRTUAL_ENV and use ple_kit_dir as cwd."""
+    ple_dir = tmp_path / "ple-kit-fake"
+    ple_dir.mkdir()
+    run_out = tmp_path / "ext-out"
+    run_out.mkdir()
+    probe = tmp_path / "probe_env.py"
+    probe.write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib, sys",
+                "out = pathlib.Path(sys.argv[1])",
+                'data = {"cwd": os.getcwd(), "has_virtual_env": "VIRTUAL_ENV" in os.environ}',
+                '(out / "probe.json").write_text(json.dumps(data), encoding="utf-8")',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    rc, exceeded, _ = _run_ple_subprocess_with_budget(
+        [sys.executable, str(probe), str(run_out)],
+        cwd=ple_dir,
+        run_out=run_out,
+        default_model="google-cloud/claude-opus-5-5",
+        pricing=DEFAULT_PRICING,
+        spent_so_far_usd=0.0,
+        max_cost_usd=5.0,
+        poll_sec=0.1,
+        env={**os.environ, "VIRTUAL_ENV": str(tmp_path / "wrong-venv")},
+    )
+    assert rc == 0
+    assert exceeded is False
+    observed = json.loads((run_out / "probe.json").read_text(encoding="utf-8"))
+    assert pathlib.Path(observed["cwd"]).resolve() == ple_dir.resolve()
+    assert observed["has_virtual_env"] is False
+
+
+def test_ple_default_out_path_stays_outside_entry_dir(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Confirms --mode ple places --out strictly outside the submission entry directory."""
+    resolved_default = resolve_ple_run_out_root(REPO_ROOT / "logs", REPO_ROOT, env={})
+    assert resolved_default != REPO_ROOT.resolve()
+    assert REPO_ROOT.resolve() not in resolved_default.parents
+
+    external = tmp_path / "ple-runs"
+    assert resolve_ple_run_out_root(external, REPO_ROOT, env={}) == external.resolve()
+
+    rc_dry = runner_main(
+        [
+            "--mode",
+            "ple",
+            "--tasks",
+            "data-center-site-model",
+            "--runs",
+            "1",
+            "--dry-run",
+            "--entry",
+            str(REPO_ROOT),
+        ]
+    )
+    assert rc_dry == 0
+    stdout = capsys.readouterr().out
+    assert "ple_out_root=" in stdout
+    out_token = [line for line in stdout.splitlines() if "[dry-run] run 1:" in line][0]
+    after_out = out_token.split("--out ", 1)[1].split(" --", 1)[0].strip().strip("'\"")
+    planned_out = pathlib.Path(after_out).resolve()
+    assert planned_out != REPO_ROOT.resolve()
+    assert REPO_ROOT.resolve() not in planned_out.parents

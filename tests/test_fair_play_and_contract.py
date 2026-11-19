@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -143,14 +144,29 @@ def test_lf_line_endings_on_scripts_and_docs() -> None:
 
 
 def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
-    """Validates LiteLLM AI Studio YAML, secret hygiene, and bash -n syntax on VM scripts."""
+    """Validates LiteLLM OpenRouter/Gemini fallback config, whitespace strip, and bash syntax."""
     proxy_yaml = REPO_ROOT / "scripts" / "litellm_aistudio.yaml"
     cfg = yaml.safe_load(proxy_yaml.read_text(encoding="utf-8"))
     models = {item["model_name"]: item["litellm_params"] for item in cfg["model_list"]}
-    assert "gemini-3.8-flash" in models
-    assert models["gemini-3.8-flash"]["model"] == "gemini/gemini-3.8-flash"
-    assert models["gemini-3.8-flash"]["api_key"] == "os.environ/GEMINI_API_KEY"
-    assert "gemini-3.8-flash-judge" in models
+
+    assert models["gemini-3.8-flash"]["model"] == "openrouter/qwen/qwen3-coder:free"
+    assert models["gemini-3.8-flash"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
+    assert models["gemini-3.8-flash-judge"]["model"] == "openrouter/qwen/qwen3-coder:free"
+    assert models["gemini-3.8-flash-judge"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
+    assert models["gemini-fallback"]["model"] == "gemini/gemini-2.5-flash"
+    assert models["gemini-fallback"]["api_key"] == "os.environ/GEMINI_API_KEY"
+
+    litellm_cfg = cfg["litellm_settings"]
+    assert litellm_cfg["drop_params"] is True
+    assert litellm_cfg["num_retries"] == 4
+    assert litellm_cfg["request_timeout"] == 180
+
+    router_cfg = cfg["router_settings"]
+    assert router_cfg["num_retries"] == 4
+    fallbacks = router_cfg["fallbacks"]
+    assert {"gemini-3.8-flash": ["gemini-fallback"]} in fallbacks
+    assert {"gemini-3.8-flash-judge": ["gemini-fallback"]} in fallbacks
+
     assert cfg["general_settings"]["master_key"] == "os.environ/MODEL_PROXY_KEY"
 
     setup_sh = REPO_ROOT / "scripts" / "setup_vm.sh"
@@ -162,6 +178,10 @@ def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
         assert "set -euo pipefail" in sh_text
         for pat in SECRET_PATTERNS:
             assert not pat.search(sh_text)
+
+    assert "tr -d '[:space:]'" in proxy_text
+    assert "OPENROUTER_API_KEY" in proxy_text
+    assert "GEMINI_API_KEY" in proxy_text
 
     assert "HF_TOKEN" in setup_text
     assert "harbor==0.20.0" in setup_text
@@ -176,6 +196,21 @@ def test_aistudio_proxy_yaml_and_vm_scripts() -> None:
         text=True,
     )
     assert syntax.returncode == 0, syntax.stderr
+
+    # Must fail cleanly when neither key is set (or keys contain only whitespace).
+    empty_env = dict(os.environ)
+    empty_env["OPENROUTER_API_KEY"] = "   \n\t "
+    empty_env["GEMINI_API_KEY"] = " \r "
+    empty_env["MODEL_PROXY_KEY"] = "local-test-token"
+    missing_proc = subprocess.run(
+        [working_bash, str(proxy_sh)],
+        env=empty_env,
+        capture_output=True,
+        text=True,
+    )
+    assert missing_proc.returncode != 0
+    assert "OPENROUTER_API_KEY" in missing_proc.stderr
+    assert "GEMINI_API_KEY" in missing_proc.stderr
 
 
 def test_devcontainer_json_and_codespace_script() -> None:
@@ -202,6 +237,7 @@ def test_devcontainer_json_and_codespace_script() -> None:
 
     secrets = cfg["secrets"]
     assert "HF_TOKEN" in secrets
+    assert "OPENROUTER_API_KEY" in secrets
     assert "GEMINI_API_KEY" in secrets
     assert cfg["postCreateCommand"] == "bash scripts/setup_codespace.sh"
 
