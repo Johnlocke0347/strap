@@ -81,6 +81,8 @@ def test_official_kit_validate_passes() -> None:
         sys.path.remove(str(PLE_KIT_DIR))
 
     if sys.platform != "win32":
+        clean_env = dict(os.environ)
+        clean_env.pop("VIRTUAL_ENV", None)
         proc = subprocess.run(
             [
                 "uv",
@@ -93,6 +95,8 @@ def test_official_kit_validate_passes() -> None:
                 "validate",
                 str(REPO_ROOT),
             ],
+            cwd=str(PLE_KIT_DIR),
+            env=clean_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

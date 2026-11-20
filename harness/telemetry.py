@@ -13,14 +13,18 @@ TELEMETRY_PREFIX = "[TELEMETRY_SUMMARY] "
 
 @dataclasses.dataclass
 class SessionTelemetry:
-    """Tracks turns, tool calls, tokens, retries, compactions, and wall time."""
+    """Tracks turns, tool calls, tokens, retries, compactions, validator use, and model IDs."""
 
     model: str
     harness_mode: str = "baseline"
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
+    response_model: str | None = None
+    response_models_seen: list[str] = dataclasses.field(default_factory=list)
     turns: int = 0
     tool_calls_total: int = 0
     tool_calls_by_name: dict[str, int] = dataclasses.field(default_factory=dict)
+    validate_ifc_calls: int = 0
+    repair_attempts: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -34,10 +38,32 @@ class SessionTelemetry:
         """Increments completed model turn count."""
         self.turns += 1
 
+    def record_response_model(self, model_id: str | None) -> bool:
+        """Records the backend model string returned by the proxy.
+
+        Returns True the first time a previously unseen model ID is observed.
+        """
+        cleaned = (model_id or "").strip()
+        if not cleaned:
+            return False
+        self.response_model = cleaned
+        if cleaned not in self.response_models_seen:
+            self.response_models_seen.append(cleaned)
+            return True
+        return False
+
     def record_tool_call(self, name: str) -> None:
         """Records one tool invocation by tool function name."""
         self.tool_calls_total += 1
         self.tool_calls_by_name[name] = self.tool_calls_by_name.get(name, 0) + 1
+
+    def record_validate_ifc(self) -> None:
+        """Increments agent-initiated `validate_ifc` tool call count."""
+        self.validate_ifc_calls += 1
+
+    def record_repair_attempt(self) -> None:
+        """Increments harness-enforced IFC repair attempt count."""
+        self.repair_attempts += 1
 
     def record_usage(
         self,
@@ -66,11 +92,15 @@ class SessionTelemetry:
         """Serializes telemetry fields without any task prompt or file contents."""
         return {
             "model": self.model,
+            "response_model": self.response_model,
+            "response_models_seen": list(self.response_models_seen),
             "harness_mode": self.harness_mode,
             "wall_time_sec": self.wall_time_sec(),
             "turns": self.turns,
             "tool_calls_total": self.tool_calls_total,
             "tool_calls_by_name": dict(sorted(self.tool_calls_by_name.items())),
+            "validate_ifc_calls": self.validate_ifc_calls,
+            "repair_attempts": self.repair_attempts,
             "input_tokens": self.input_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "output_tokens": self.output_tokens,

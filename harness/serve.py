@@ -35,15 +35,17 @@ import os
 import posixpath
 import re
 import sys
+import tempfile
 import types
 from typing import Any
 
 import openai
 
 try:
-  from harness import hooks, taskbridge, telemetry
+  from harness import hooks, ifc_validate, taskbridge, telemetry
 except ImportError:
   import hooks
+  import ifc_validate
   import taskbridge
   import telemetry
 
@@ -658,6 +660,7 @@ class Reply:
         None,
         None,
     )
+    self.model: str | None = None
     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
     self._by_index, self._by_id, self._last = {}, {}, None
 
@@ -889,10 +892,13 @@ class Agent:
     self.messages = [
         {
             "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
+            "content": (
+                SYSTEM.format(
+                    workdir=self.session.workdir,
+                    mcp=mcp,
+                    minutes=int(left / 60) if left else "unlimited",
+                )
+                + self.hooks.system_prompt_suffix()
             ),
         },
         {"role": "user", "content": instruction},
@@ -940,7 +946,10 @@ class Agent:
           if visible(reply.text) or nudges >= 2:
             final_text = text or self.session.final_message
             followup = await self.hooks.on_before_final(
-                self.session, final_text
+                self.session,
+                final_text,
+                validate_fn=self._gate_validate_ifc,
+                telemetry=self.telemetry,
             )
             if followup:
               nudges, head = 0, ""
@@ -1430,6 +1439,7 @@ class Agent:
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
+        reply.model = getattr(chunk, "model", None) or reply.model
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
@@ -1518,6 +1528,7 @@ class Agent:
         )
       elif kind in ("response.completed", "response.incomplete"):
         done = event.response
+        reply.model = getattr(done, "model", None) or reply.model
         items = [i.model_dump(exclude_none=True) for i in done.output or []]
         reply.extra = {"output_items": items}
         reply.text = "".join(
@@ -1549,6 +1560,8 @@ class Agent:
     Args:
       reply: Completed `Reply` from `stream()`.
     """
+    if reply.model and self.telemetry.record_response_model(reply.model):
+      await self.session.log(f"model_returned={reply.model}")
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
@@ -1606,12 +1619,15 @@ class Agent:
       elif name == "mcp_find":
         out = self.find_mcp(str(args.get("query", "")))
       else:
-        handler = {
+        handlers: dict[str, Any] = {
             "bash": self.bash,
             "read_file": self.read_file,
             "write_file": self.write_file,
             "edit_file": self.edit_file,
-        }.get(name)
+        }
+        if self.hooks.mode in ("validate", "validate_gate"):
+          handlers["validate_ifc"] = self.validate_ifc
+        handler = handlers.get(name)
         out = (
             clip(await handler(**args))
             if handler
@@ -1734,6 +1750,58 @@ class Agent:
         text.replace(old_text, new_text, -1 if replace_all else 1),
     )
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+  async def _run_ifc_validation(
+      self, path: str = "submission/model.ifc", *, count_tool_call: bool
+  ) -> tuple[dict[str, Any], str]:
+    """Reads `path` via taskbridge `read_file` and runs Tier 0+1 IFC validation."""
+    if count_tool_call:
+      self.telemetry.record_validate_ifc()
+    target = (
+        path.strip()
+        if isinstance(path, str) and path.strip()
+        else "submission/model.ifc"
+    )
+    try:
+      data = await self.session.read_file(self.path(target))
+    except taskbridge.TaskError as exc:
+      rep: dict[str, Any] = {
+          "file": target,
+          "ok": False,
+          "n_entities": 0,
+          "errors": [{"code": "file:missing", "detail": str(exc)}],
+          "warnings": [],
+          "tier1_ifcopenshell": "skipped",
+      }
+      return rep, json.dumps(rep, indent=1)
+
+    tmp_path: str | None = None
+    try:
+      with tempfile.NamedTemporaryFile(
+          prefix="strap_ifc_", suffix=".ifc", delete=False
+      ) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+      rep = await asyncio.to_thread(
+          ifc_validate.report, tmp_path, display_path=target
+      )
+    finally:
+      if tmp_path and os.path.exists(tmp_path):
+        with contextlib.suppress(OSError):
+          os.unlink(tmp_path)
+    return rep, json.dumps(rep, indent=1)
+
+  async def validate_ifc(self, path: str = "submission/model.ifc") -> str:
+    """Validates an IFC file from the task container using Tier 0 + Tier 1 checks."""
+    _, text = await self._run_ifc_validation(path, count_tool_call=True)
+    return text
+
+  async def _gate_validate_ifc(
+      self, path: str = "submission/model.ifc"
+  ) -> dict[str, Any]:
+    """Runs IFC validation for `validate_gate` without incrementing agent tool calls."""
+    rep, _ = await self._run_ifc_validation(path, count_tool_call=False)
+    return rep
 
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.
