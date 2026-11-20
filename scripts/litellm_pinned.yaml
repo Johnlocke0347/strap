@@ -1,13 +1,13 @@
-# Pinned-model proxy for STRAP experiments. NO silent fallbacks, NO OpenRouter free-model aliasing.
+# Pinned-model proxy for STRAP experiments. NO silent fallbacks.
 model_list:
-  - model_name: gemini-3.8-flash
+  - model_name: gemma-4-26b
     litellm_params:
-      model: gemini/gemini-3.8-flash
-      api_key: os.environ/GEMINI_API_KEY
-  - model_name: gemini-3.8-flash-judge
+      model: openrouter/google/gemma-4-26b-a4b-it:free
+      api_key: os.environ/OPENROUTER_API_KEY
+  - model_name: gemma-4-26b-judge
     litellm_params:
-      model: gemini/gemini-3.8-flash
-      api_key: os.environ/GEMINI_API_KEY
+      model: openrouter/google/gemma-4-26b-a4b-it:free
+      api_key: os.environ/OPENROUTER_API_KEY
 
 litellm_settings:
   drop_params: true

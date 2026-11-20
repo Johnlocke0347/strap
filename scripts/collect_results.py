@@ -19,6 +19,7 @@ from typing import Any
 
 TELEMETRY_PREFIX = "[TELEMETRY_SUMMARY] "
 DEFAULT_FLASH_RATES = (0.30, 0.03, 2.50)  # (input, cache_read, output) per 1M tokens
+DEFAULT_GEMMA_RATES = (0.10, 0.01, 0.40)  # provisional rates matching eval/pricing.py
 
 
 def _parse_trial_telemetry(trial_dir: str) -> dict[str, Any]:
@@ -64,9 +65,17 @@ def _elapsed_sec(started: str | None, finished: str | None) -> float | None:
         return None
 
 
-def _estimate_cost(in_tok: int, cache_tok: int, out_tok: int) -> float:
+def _rates_for_model(model: str | None) -> tuple[float, float, float]:
+    if "gemma" in (model or "").lower():
+        return DEFAULT_GEMMA_RATES
+    return DEFAULT_FLASH_RATES
+
+
+def _estimate_cost(
+    in_tok: int, cache_tok: int, out_tok: int, model: str | None = None
+) -> float:
     uncached = max(0, in_tok - min(in_tok, cache_tok))
-    r_in, r_cache, r_out = DEFAULT_FLASH_RATES
+    r_in, r_cache, r_out = _rates_for_model(model)
     return round(
         (uncached * r_in + min(in_tok, cache_tok) * r_cache + out_tok * r_out) / 1_000_000.0,
         6,
@@ -113,6 +122,8 @@ def main() -> None:
             wall = _elapsed_sec(ae.get("started_at"), ae.get("finished_at"))
 
         gates = m.get("gate_errors") or []
+        model_returned = telem.get("response_model") or telem.get("model")
+        model_str = model_returned if isinstance(model_returned, str) else None
         rows.append(
             {
                 "arm": a.arm,
@@ -122,7 +133,7 @@ def main() -> None:
                 "verdict": m.get("verdict"),
                 "gate_errors": gates,
                 "gate_pass": bool(m.get("valid") and float(m.get("valid")) > 0),
-                "model_returned": telem.get("response_model") or telem.get("model"),
+                "model_returned": model_returned,
                 "response_models_seen": telem.get("response_models_seen") or [],
                 "validate_ifc_calls": int(telem.get("validate_ifc_calls") or 0),
                 "repair_attempts": int(telem.get("repair_attempts") or 0),
@@ -132,7 +143,7 @@ def main() -> None:
                 "wall_time_sec": wall,
                 "tool_calls_total": telem.get("tool_calls_total"),
                 "turns": telem.get("turns"),
-                "cost_est_usd": _estimate_cost(in_tok, cache_tok, out_tok),
+                "cost_est_usd": _estimate_cost(in_tok, cache_tok, out_tok, model=model_str),
             }
         )
 

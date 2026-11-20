@@ -275,19 +275,18 @@ async def test_validate_gate_caps_at_five_repairs_and_skips_non_ifc(
 
 
 def test_pinned_proxy_yaml_has_no_fallbacks_and_matches_submission() -> None:
-    """Confirms pinned proxy YAML uses gemini/gemini-3.8-flash with zero fallbacks."""
+    """Confirms pinned YAML routes gemma-4-26b via OpenRouter with zero fallbacks."""
     pinned_text = (REPO_ROOT / "scripts" / "litellm_pinned.yaml").read_text(encoding="utf-8")
     pinned = yaml.safe_load(pinned_text)
     assert "router_settings" not in pinned or "fallbacks" not in pinned.get("router_settings", {})
-    for item in pinned["model_list"]:
-        target_model = str(item.get("litellm_params", {}).get("model", "")).lower()
-        assert "openrouter" not in target_model
     models = {m["model_name"]: m["litellm_params"] for m in pinned["model_list"]}
-    assert models["gemini-3.8-flash"]["model"] == "gemini/gemini-3.8-flash"
-    assert models["gemini-3.8-flash"]["api_key"] == "os.environ/GEMINI_API_KEY"
+    assert models["gemma-4-26b"]["model"] == "openrouter/google/gemma-4-26b-a4b-it:free"
+    assert models["gemma-4-26b"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
+    assert models["gemma-4-26b-judge"]["model"] == "openrouter/google/gemma-4-26b-a4b-it:free"
+    assert models["gemma-4-26b-judge"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
-    assert sub["model_api"] == "google-cloud/gemini-3.8-flash"
+    assert sub["model_api"] == "google-cloud/gemma-4-26b"
 
     reqs = (REPO_ROOT / "harness" / "requirements.txt").read_text(encoding="utf-8")
     assert "ifcopenshell" in reqs
