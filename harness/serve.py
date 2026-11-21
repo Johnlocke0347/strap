@@ -931,6 +931,9 @@ class Agent:
     self.effort = {"reasoning_effort": get_effort(self.model)}
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = self.model.lower().startswith(RESPONSES_MODELS)
+    self.keep_reasoning = any(
+        m in self.model.lower() for m in ("claude", "gemini", "glm", "deepseek", "kimi")
+    )
     self.finish_margin = FINISH_MARGIN_SEC
 
   async def run(self) -> str:
@@ -995,7 +998,12 @@ class Agent:
           # A turn with neither (its output went to hidden reasoning, or a
           # content filter stopped it) is not sent back: endpoints refuse an
           # assistant message with null content and no tool calls.
-          self.messages.append(reply.message())
+          msg = reply.message()
+          if not self.keep_reasoning:
+            msg.pop("reasoning_content", None)
+            msg.pop("reasoning", None)
+            msg.pop("provider_specific_fields", None)
+          self.messages.append(msg)
         text = visible(head + reply.text)
         if text:
           self.session.final_message = text
@@ -1312,6 +1320,7 @@ class Agent:
         self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
+        or self.drop_reasoning_content(error)
         or self.shrink_output(error)
     )
 
@@ -1363,6 +1372,20 @@ class Agent:
       return False
     self.effort = {}
     return True
+
+  def drop_reasoning_content(self, error: str) -> bool:
+    """Strips `reasoning_content` from stored assistant messages when rejected."""
+    if not re.search(r"reasoning_content|provider_specific_fields", error) or not UNSUPPORTED.search(error):
+      return False
+    changed = self.keep_reasoning
+    self.keep_reasoning = False
+    for m in self.messages:
+      if m.get("role") == "assistant":
+        for k in ("reasoning_content", "reasoning", "provider_specific_fields"):
+          if k in m:
+            m.pop(k, None)
+            changed = True
+    return changed
 
   def shrink_output(self, error: str) -> bool:
     """Lowers `output_ceiling` when `error` indicates a smaller output limit.
