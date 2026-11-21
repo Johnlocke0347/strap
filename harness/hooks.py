@@ -5,36 +5,52 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import pathlib
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 SUPPORTED_MODES: tuple[str, ...] = ("baseline", "validate", "validate_gate")
+SUPPORTED_VALIDATOR_WHERE: tuple[str, ...] = ("serve", "container")
 MAX_REPAIR_ATTEMPTS: int = 5
-DEFAULT_IFC_PATH: str = "submission/model.ifc"
+CONTAINER_VALIDATOR_PATH: str = "/tmp/strap_ifc_validate.py"
+_IFC_TOKEN_RE = re.compile(r"[^\s'\"`;&|<>()]+\.ifc\b", re.IGNORECASE)
+_BASH_MUTATION_RE = re.compile(
+    r"(?:>>?|\btee\b|\bcp\b|\bmv\b|\btouch\b|\bwrite|\bopen\(|\.save\(|-o\b|--out\b|"
+    + re.escape(CONTAINER_VALIDATOR_PATH)
+    + r")",
+    re.IGNORECASE,
+)
 
 VALIDATE_IFC_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "validate_ifc",
         "description": (
-            "Validate an IFC deliverable file in the container (STEP syntax, UnitsInContext, "
-            "GlobalIds, dangling references, ObjectPlacement, Body geometry representation, "
-            "and IfcOpenShell extraction/schema checks). Returns JSON with ok, errors, warnings."
+            "Validate an IFC deliverable file at an explicit container path (STEP syntax, "
+            "UnitsInContext, GlobalIds, dangling references, ObjectPlacement, Body geometry "
+            "representation, and IfcOpenShell extraction/schema checks). Returns JSON."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": (
-                        "Container path to the IFC file (default: submission/model.ifc)."
-                    ),
+                    "description": "Explicit container path to the .ifc file to validate.",
                 },
             },
-            "required": [],
+            "required": ["path"],
         },
     },
 }
+
+
+def _extract_touched_ifc_from_bash(command: str) -> str | None:
+    """Returns a `.ifc` path if `bash` appears to create/edit/validate one."""
+    tokens: list[str] = _IFC_TOKEN_RE.findall(command)
+    if not tokens or not _BASH_MUTATION_RE.search(command):
+        return None
+    return str(tokens[-1]).strip()
 
 
 @dataclasses.dataclass
@@ -42,23 +58,31 @@ class HarnessHooks:
     """Extension hooks invoked around the agent loop."""
 
     mode: str = "baseline"
+    validator_where: str = "serve"
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS
     repair_attempts: int = 0
     last_ifc_path: str | None = None
 
     def system_prompt_suffix(self) -> str:
         """Returns optional single-line system prompt addition for non-baseline modes."""
-        if self.mode in ("validate", "validate_gate"):
+        if self.mode not in ("validate", "validate_gate"):
+            return ""
+        if self.validator_where == "container":
             return (
-                "\n- Use the validate_ifc tool (default path: submission/model.ifc) to verify "
-                "STEP syntax, UnitsInContext, GlobalIds, ObjectPlacement, and tessellatable Body "
-                "geometry before finishing."
+                f"\n- Before finishing, validate any .ifc file you create or edit by running "
+                f"`python3 {CONTAINER_VALIDATOR_PATH} --tier0-only <path>` via bash."
             )
-        return ""
+        return (
+            "\n- Call validate_ifc(path=...) with the explicit path to any .ifc file you create "
+            "or edit to check STEP syntax, units, GlobalIds, placement, and Body geometry before "
+            "finishing."
+        )
 
     async def on_task_start(self, session: Any, instruction: str) -> str:
-        """Transforms or augments the task prompt before the first model call."""
-        _ = session
+        """Uploads pure-Python Tier-0 validator into container when VALIDATOR_WHERE=container."""
+        if self.mode in ("validate", "validate_gate") and self.validator_where == "container":
+            validator_src = pathlib.Path(__file__).with_name("ifc_validate.py").read_bytes()
+            await session.write_file(CONTAINER_VALIDATOR_PATH, validator_src)
         return instruction
 
     async def on_tool_result(
@@ -67,15 +91,27 @@ class HarnessHooks:
         tool_name: str,
         args: dict[str, Any],
         result: str,
+        *,
+        telemetry: Any | None = None,
     ) -> str:
-        """Tracks the most recently validated or written IFC path for gate enforcement."""
+        """Tracks touched `.ifc` paths (file-type keyed) and container validator calls."""
         _ = session
-        if self.mode != "baseline" and tool_name in ("validate_ifc", "write_file", "edit_file"):
+        if self.mode == "baseline":
+            return result
+
+        if tool_name in ("validate_ifc", "write_file", "edit_file"):
             raw_path = args.get("path")
             if isinstance(raw_path, str):
                 cleaned = raw_path.strip()
                 if cleaned.lower().endswith(".ifc"):
                     self.last_ifc_path = cleaned
+        elif tool_name == "bash":
+            cmd = str(args.get("command") or "")
+            if CONTAINER_VALIDATOR_PATH in cmd and telemetry is not None:
+                telemetry.record_validate_ifc()
+            touched = _extract_touched_ifc_from_bash(cmd)
+            if touched:
+                self.last_ifc_path = touched
         return result
 
     async def on_before_final(
@@ -86,22 +122,13 @@ class HarnessHooks:
         validate_fn: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         telemetry: Any | None = None,
     ) -> str | None:
-        """Optionally intercepts completion in `validate_gate` mode until IFC passes or cap hits."""
+        """Intercepts finish in `validate_gate` iff an `.ifc` file was touched this session."""
         _ = candidate_summary
-        if self.mode != "validate_gate" or validate_fn is None:
+        if self.mode != "validate_gate" or validate_fn is None or self.last_ifc_path is None:
             return None
 
-        target_path = self.last_ifc_path or DEFAULT_IFC_PATH
+        target_path = self.last_ifc_path
         rep = await validate_fn(target_path)
-        errors = rep.get("errors") or []
-        missing_default = (
-            self.last_ifc_path is None
-            and ".ifc" not in (getattr(session, "instruction", "") or "").lower()
-            and any(isinstance(e, dict) and e.get("code") == "file:missing" for e in errors)
-        )
-        if missing_default:
-            return None
-
         if rep.get("ok"):
             return None
 
@@ -121,27 +148,46 @@ class HarnessHooks:
         report_json = json.dumps(rep, indent=1)
         if len(report_json) > 12_000:
             report_json = report_json[:12_000] + "\n... [truncated]"
+        recheck_hint = (
+            f"run `python3 {CONTAINER_VALIDATOR_PATH} --tier0-only {target_path}` via bash"
+            if self.validator_where == "container"
+            else f"call `validate_ifc(path={target_path!r})`"
+        )
         return (
-            f"Before finishing, `{target_path}` failed `validate_ifc` "
+            f"Before finishing, `{target_path}` failed IFC validation "
             f"(repair attempt {self.repair_attempts}/{self.max_repair_attempts}). "
-            "Fix every error below and call `validate_ifc` again before your final answer:\n"
+            f"Fix every error below and {recheck_hint} again before your final answer:\n"
             f"```json\n{report_json}\n```"
         )
 
     def extra_tools(self) -> list[dict[str, Any]]:
-        """Returns additional OpenAI function tool specs for active mode."""
-        if self.mode in ("validate", "validate_gate"):
+        """Exposes `validate_ifc` only when mode is validate/validate_gate and where=serve."""
+        if self.mode in ("validate", "validate_gate") and self.validator_where == "serve":
             return [VALIDATE_IFC_TOOL]
         return []
 
 
-def load_hooks(mode: str | None = None) -> HarnessHooks:
-    """Instantiates `HarnessHooks` for `mode` or `HARNESS_MODE` (default: baseline)."""
-    resolved = (mode if mode is not None else os.environ.get("HARNESS_MODE", "baseline")).strip()
-    if not resolved:
-        resolved = "baseline"
-    if resolved in SUPPORTED_MODES:
-        return HarnessHooks(mode=resolved)
-    raise ValueError(
-        f"Unsupported HARNESS_MODE {resolved!r}; expected one of {SUPPORTED_MODES}"
-    )
+def load_hooks(
+    mode: str | None = None,
+    validator_where: str | None = None,
+) -> HarnessHooks:
+    """Instantiates `HarnessHooks` for `HARNESS_MODE` and `VALIDATOR_WHERE`."""
+    resolved_mode = (
+        mode if mode is not None else os.environ.get("HARNESS_MODE", "baseline")
+    ).strip() or "baseline"
+    if resolved_mode not in SUPPORTED_MODES:
+        raise ValueError(
+            f"Unsupported HARNESS_MODE {resolved_mode!r}; expected one of {SUPPORTED_MODES}"
+        )
+
+    resolved_where = (
+        validator_where
+        if validator_where is not None
+        else os.environ.get("VALIDATOR_WHERE", "serve")
+    ).strip() or "serve"
+    if resolved_where not in SUPPORTED_VALIDATOR_WHERE:
+        raise ValueError(
+            f"Unsupported VALIDATOR_WHERE {resolved_where!r}; "
+            f"expected one of {SUPPORTED_VALIDATOR_WHERE}"
+        )
+    return HarnessHooks(mode=resolved_mode, validator_where=resolved_where)

@@ -351,30 +351,49 @@ def _map_container_path(
     workdir: pathlib.Path,
     container_workdir: str,
     raw_path: str,
+    *,
+    container_tmp: pathlib.Path | None = None,
 ) -> pathlib.Path:
-    """Maps container path (`/app/...` or relative) safely inside `workdir`."""
+    """Maps container path (`/app/...`, `/tmp/...`, or relative) inside isolated dirs."""
     norm = posixpath.normpath(
         raw_path if raw_path.startswith("/") else posixpath.join(container_workdir, raw_path)
     )
     prefix = container_workdir.rstrip("/")
-    if norm == prefix:
+    if container_tmp is not None and (norm == "/tmp" or norm.startswith("/tmp/")):
+        rel = "" if norm == "/tmp" else norm[len("/tmp/") :]
+        base_dir = container_tmp
+    elif norm == prefix:
         rel = ""
+        base_dir = workdir
     elif norm.startswith(prefix + "/"):
         rel = norm[len(prefix) + 1 :]
+        base_dir = workdir
     else:
         raise ValueError(f"Path {raw_path!r} escapes mock container workdir {container_workdir!r}")
-    resolved = (workdir / rel).resolve()
-    root_resolved = workdir.resolve()
+    resolved = (base_dir / rel).resolve()
+    root_resolved = base_dir.resolve()
     if resolved != root_resolved and root_resolved not in resolved.parents:
         raise ValueError(f"Path traversal blocked: {raw_path!r}")
     return resolved
 
 
-def _rewrite_workdir_refs(command: str, workdir: pathlib.Path, container_workdir: str) -> str:
-    """Rewrites `/app/...` tokens in shell commands to `workdir.as_posix()` on Windows."""
-    posix_root = workdir.resolve().as_posix()
-    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(container_workdir)}(?=/|$|[\s'\"`])")
-    return pattern.sub(posix_root, command)
+def _rewrite_workdir_refs(
+    command: str,
+    workdir: pathlib.Path,
+    container_workdir: str,
+    *,
+    container_tmp: pathlib.Path | None = None,
+) -> str:
+    """Rewrites `/app/...` and `/tmp/...` tokens in shell commands to host mock paths."""
+    replacements: dict[str, str] = {
+        container_workdir.rstrip("/"): workdir.resolve().as_posix(),
+    }
+    if container_tmp is not None:
+        replacements["/tmp"] = container_tmp.resolve().as_posix()
+    prefixes = sorted(replacements, key=len, reverse=True)
+    alternation = "|".join(re.escape(p) for p in prefixes)
+    pattern = re.compile(rf"(?<![A-Za-z0-9_])({alternation})(?=/|$|[\s'\"`])")
+    return pattern.sub(lambda m: replacements[m.group(1)], command)
 
 
 def _run_bash_sync(
@@ -382,6 +401,8 @@ def _run_bash_sync(
     workdir: pathlib.Path,
     container_workdir: str,
     timeout_sec: int,
+    *,
+    container_tmp: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Executes `command` via bash (or fallback sh) inside `workdir`."""
     bash_exe = shutil.which("bash")
@@ -390,7 +411,12 @@ def _run_bash_sync(
             "ok": False,
             "error": "bash executable not found on host PATH",
         }
-    rewritten = _rewrite_workdir_refs(command, workdir, container_workdir)
+    rewritten = _rewrite_workdir_refs(
+        command,
+        workdir,
+        container_workdir,
+        container_tmp=container_tmp,
+    )
     env = os.environ.copy()
     env["MSYS_NO_PATHCONV"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -501,6 +527,41 @@ class MockEvaluator:
         final_message = ""
         start = time.monotonic()
 
+        with tempfile.TemporaryDirectory(prefix="ple_mock_tmp_") as tmp_dir:
+            container_tmp = pathlib.Path(tmp_dir)
+            return await self._run_session_ws(
+                ws_url=ws_url,
+                instruction=instruction,
+                workdir=workdir,
+                container_tmp=container_tmp,
+                allowed_bases=allowed_bases,
+                mcp_servers=mcp_servers,
+                logs=logs,
+                usage_events=usage_events,
+                ended_type=ended_type,
+                final_message=final_message,
+                timeout_sec=timeout_sec,
+                cancel_after_sec=cancel_after_sec,
+                start=start,
+            )
+
+    async def _run_session_ws(
+        self,
+        *,
+        ws_url: str,
+        instruction: str,
+        workdir: pathlib.Path,
+        container_tmp: pathlib.Path,
+        allowed_bases: list[str],
+        mcp_servers: list[dict[str, Any]],
+        logs: list[str],
+        usage_events: list[dict[str, Any]],
+        ended_type: str,
+        final_message: str,
+        timeout_sec: int,
+        cancel_after_sec: float | None,
+        start: float,
+    ) -> MockEvalOutcome:
         async with websockets.connect(ws_url, max_size=16 * 2**20, ping_interval=None) as ws:
             task_frame = {
                 "type": "task",
@@ -546,7 +607,12 @@ class MockEvaluator:
                         final_message = str(msg.get("message") or "")
                         break
                     elif mtype in ("exec", "read_file", "write_file", "http"):
-                        reply = await self._handle_request(msg, workdir, allowed_bases)
+                        reply = await self._handle_request(
+                            msg,
+                            workdir,
+                            allowed_bases,
+                            container_tmp=container_tmp,
+                        )
                         await ws.send(json.dumps(reply))
             finally:
                 if cancel_task is not None and not cancel_task.done():
@@ -568,12 +634,19 @@ class MockEvaluator:
         msg: dict[str, Any],
         workdir: pathlib.Path,
         allowed_bases: list[str],
+        *,
+        container_tmp: pathlib.Path | None = None,
     ) -> dict[str, Any]:
         rid = str(msg["id"])
         mtype = msg["type"]
         try:
             if mtype == "read_file":
-                target = _map_container_path(workdir, self.container_workdir, str(msg["path"]))
+                target = _map_container_path(
+                    workdir,
+                    self.container_workdir,
+                    str(msg["path"]),
+                    container_tmp=container_tmp,
+                )
                 if not target.is_file():
                     return {"type": "result", "id": rid, "ok": False, "error": "file not found"}
                 data = target.read_bytes()
@@ -586,7 +659,12 @@ class MockEvaluator:
                     "truncated": False,
                 }
             if mtype == "write_file":
-                target = _map_container_path(workdir, self.container_workdir, str(msg["path"]))
+                target = _map_container_path(
+                    workdir,
+                    self.container_workdir,
+                    str(msg["path"]),
+                    container_tmp=container_tmp,
+                )
                 target.parent.mkdir(parents=True, exist_ok=True)
                 data = base64.b64decode(str(msg["content_b64"]))
                 mode = "ab" if msg.get("append") else "wb"
@@ -605,6 +683,7 @@ class MockEvaluator:
                     workdir,
                     self.container_workdir,
                     int(msg.get("timeout_sec") or 60),
+                    container_tmp=container_tmp,
                 )
                 return {"type": "result", "id": rid, **res}
             if mtype == "http":

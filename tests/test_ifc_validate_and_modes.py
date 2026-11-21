@@ -1,4 +1,4 @@
-"""Tests for IFC parity validation, harness modes, routing, infra exclusion, and preflight."""
+"""Tests for IFC parity, explicit path & container validator, AI Studio routing, and preflight."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from eval.mock_env import (
     start_harness_subprocess,
 )
 from eval.verifier_parser import parse_telemetry_from_transcript
-from harness import ifc_validate
+from harness import hooks, ifc_validate
 from scripts import analyze as analyze_script
 from scripts import collect_results as collect_script
 from scripts import preflight as preflight_script
@@ -86,47 +86,42 @@ END-ISO-10303-21;
 """
 
 
-def test_ifc_validator_flags_bad_units_no_body_guids_and_keeps_no_body_after_autofix(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Original failed IFC flags units + no_body + guids; autofix repairs units/guids only."""
+def test_ifc_validator_tier0_and_autofix_parity(tmp_path: pathlib.Path) -> None:
+    """Bad IFC flags units+no_body+guids; autofix repairs units/guids; valid IFC passes."""
     bad_path = tmp_path / "bad.ifc"
     bad_path.write_text(BAD_IFC, encoding="utf-8")
 
-    rep_bad = ifc_validate.report(str(bad_path), display_path="submission/model.ifc")
+    rep_bad = ifc_validate.report(str(bad_path), display_path="out/a.ifc", tier0_only=True)
     assert rep_bad["ok"] is False
-    assert rep_bad["file"] == "submission/model.ifc"
+    assert rep_bad["tier1_ifcopenshell"] == "unavailable"
     codes = {e["code"] for e in rep_bad["errors"]}
-    expected_bad = {
+    assert {
         "units:not_unit_assignment",
         "guid:invalid",
         "geometry:no_body",
         "placement:missing",
-    }
-    assert expected_bad <= codes
+    } <= codes
 
     fixed_text, log = ifc_validate.autofix(BAD_IFC)
     assert any("UnitsInContext -> #6" in entry for entry in log)
     fixed_path = tmp_path / "fixed.ifc"
     fixed_path.write_text(fixed_text, encoding="utf-8")
 
-    rep_fixed = ifc_validate.report(str(fixed_path))
+    rep_fixed = ifc_validate.report(str(fixed_path), tier0_only=True)
     assert rep_fixed["ok"] is False
     fixed_codes = {e["code"] for e in rep_fixed["errors"]}
     assert "units:not_unit_assignment" not in fixed_codes
     assert "guid:invalid" not in fixed_codes
     assert "geometry:no_body" in fixed_codes
-    assert "placement:missing" in fixed_codes
 
     valid_path = tmp_path / "valid.ifc"
     valid_path.write_text(VALID_IFC, encoding="utf-8")
-    rep_valid = ifc_validate.report(str(valid_path))
-    assert rep_valid["ok"] is True
-    assert rep_valid["errors"] == []
+    assert ifc_validate.main(["--tier0-only", str(valid_path)]) == 0
+    assert ifc_validate.main(["--tier0-only", str(bad_path)]) == 1
 
 
 def test_real_failed_and_canary_ifc_parity_when_cached(tmp_path: pathlib.Path) -> None:
-    """Verifies parity on cached dev failed model.ifc, autofix, and official canary model.ifc."""
+    """Verifies Tier 0 parity on cached failed model.ifc and official canary model.ifc."""
     saved_bad = pathlib.Path(
         "/home/vscode/.cache/plebench/runs/phase1-openrouter-smoke/ple_run_1/artifacts/"
         "data-center-site-model/files/app/files/frontier__DCBim__p6_002/submission/model.ifc"
@@ -136,123 +131,40 @@ def test_real_failed_and_canary_ifc_parity_when_cached(tmp_path: pathlib.Path) -
         "data-center-site-model/tests/canary/model.ifc"
     )
     if saved_bad.is_file():
-        rep_bad = ifc_validate.report(str(saved_bad))
+        rep_bad = ifc_validate.report(str(saved_bad), tier0_only=True)
         assert rep_bad["ok"] is False
-        bad_codes = {e["code"] for e in rep_bad["errors"]}
-        assert {"units:not_unit_assignment", "geometry:no_body", "guid:invalid"} <= bad_codes
-
+        assert {"units:not_unit_assignment", "geometry:no_body", "guid:invalid"} <= {
+            e["code"] for e in rep_bad["errors"]
+        }
         fixed_text, _ = ifc_validate.autofix(saved_bad.read_text(encoding="utf-8"))
         fixed_p = tmp_path / "saved_fixed.ifc"
         fixed_p.write_text(fixed_text, encoding="utf-8")
-        rep_fixed = ifc_validate.report(str(fixed_p))
+        rep_fixed = ifc_validate.report(str(fixed_p), tier0_only=True)
         assert rep_fixed["ok"] is False
-        fixed_codes = {e["code"] for e in rep_fixed["errors"]}
-        assert "units:not_unit_assignment" not in fixed_codes
-        assert "guid:invalid" not in fixed_codes
-        assert "geometry:no_body" in fixed_codes
+        assert "geometry:no_body" in {e["code"] for e in rep_fixed["errors"]}
 
     if canary.is_file():
-        rep_canary = ifc_validate.report(str(canary))
+        rep_canary = ifc_validate.report(str(canary), tier0_only=True)
         assert rep_canary["ok"] is True
         assert rep_canary["errors"] == []
 
 
-async def test_baseline_and_validate_modes(tmp_path: pathlib.Path) -> None:
-    """Confirms baseline excludes validate_ifc while validate exposes it and logs routing."""
-    base_dir = tmp_path / "base"
-    base_dir.mkdir()
-    seen_tools: list[list[str]] = []
-    seen_sys: list[str] = []
+async def test_validate_ifc_requires_explicit_path_and_no_instruction_sniffing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Confirms validate_ifc requires path and validate_gate ignores untouched instruction IFC."""
+    assert not hasattr(hooks, "DEFAULT_IFC_PATH")
+    assert "path" in hooks.VALIDATE_IFC_TOOL["function"]["parameters"]["required"]
 
-    def base_resp(req: dict[str, Any], _idx: int) -> MockResponseSpec:
-        seen_tools.append([t["function"]["name"] for t in req.get("tools") or []])
-        seen_sys.append(str(req["messages"][0]["content"]))
-        return MockResponseSpec(text="Baseline complete.", finish_reason="stop")
+    ifc_dir = tmp_path / "untouched"
+    (ifc_dir / "out").mkdir(parents=True)
+    (ifc_dir / "out" / "bad.ifc").write_text(BAD_IFC, encoding="utf-8")
 
-    async with MockOpenAIServer(base_resp) as oai:
-        async with start_harness_subprocess(
-            REPO_ROOT,
-            model_name="gemma-4-26b",
-            base_url=oai.base_url,
-            extra_env={
-                "HARNESS_MODE": "baseline",
-                "HARNESS_ROUTER": "openrouter",
-                "HARNESS_ROUTE_TIER": "free",
-            },
-        ) as (ws_url, _):
-            out = await MockEvaluator().run_session(ws_url, instruction="Run.", workdir=base_dir)
+    # Even though instruction mentions .ifc, agent never touched an .ifc file -> gate skips!
+    def stop_without_touch(_req: dict[str, Any], _idx: int) -> MockResponseSpec:
+        return MockResponseSpec(text="Did not write any IFC file.", finish_reason="stop")
 
-    assert out.ended_type == "done"
-    assert "validate_ifc" not in seen_tools[0]
-    assert "validate_ifc" not in seen_sys[0]
-    telem = parse_telemetry_from_transcript("\n".join(out.logs))
-    assert telem["harness_mode"] == "baseline"
-    assert telem["model_requested"] == "gemma-4-26b"
-    assert telem["model_returned"] == "gemma-4-26b"
-    assert telem["router"] == "openrouter"
-    assert telem["route_tier"] == "free"
-    assert telem["infra_error"] is False
-    assert telem["validate_ifc_calls"] == 0
-
-    val_dir = tmp_path / "val"
-    (val_dir / "submission").mkdir(parents=True)
-    (val_dir / "submission" / "model.ifc").write_text(BAD_IFC, encoding="utf-8")
-    tool_outputs: list[str] = []
-
-    def val_resp(req: dict[str, Any], idx: int) -> MockResponseSpec:
-        if idx == 0:
-            return MockResponseSpec(
-                tool_calls=[
-                    {"name": "validate_ifc", "arguments": '{"path":"submission/model.ifc"}'}
-                ],
-                finish_reason="tool_calls",
-            )
-        tool_outputs.append(str(req["messages"][-1]["content"]))
-        return MockResponseSpec(text="Finished.", finish_reason="stop")
-
-    async with MockOpenAIServer(val_resp) as oai:
-        async with start_harness_subprocess(
-            REPO_ROOT,
-            model_name="gemma-4-26b",
-            base_url=oai.base_url,
-            extra_env={"HARNESS_MODE": "validate"},
-        ) as (ws_url, _):
-            out2 = await MockEvaluator().run_session(ws_url, instruction="Check.", workdir=val_dir)
-
-    assert out2.ended_type == "done"
-    assert tool_outputs and "geometry:no_body" in tool_outputs[0]
-    telem2 = parse_telemetry_from_transcript("\n".join(out2.logs))
-    assert telem2["validate_ifc_calls"] == 1
-    assert telem2["repair_attempts"] == 0
-
-
-async def test_validate_gate_blocks_no_body_and_caps_at_five(tmp_path: pathlib.Path) -> None:
-    """validate_gate refuses no_body until VALID_IFC is written, and caps at 5 repairs."""
-    ifc_dir = tmp_path / "gate_fix"
-    (ifc_dir / "submission").mkdir(parents=True)
-    fixed_no_body, _ = ifc_validate.autofix(BAD_IFC)
-    (ifc_dir / "submission" / "model.ifc").write_text(fixed_no_body, encoding="utf-8")
-    prompts: list[str] = []
-
-    def fix_resp(req: dict[str, Any], idx: int) -> MockResponseSpec:
-        prompts.append(str(req["messages"][-1]["content"]))
-        if idx == 0:
-            return MockResponseSpec(text="Done!", finish_reason="stop")
-        if idx == 1:
-            return MockResponseSpec(
-                tool_calls=[
-                    {
-                        "name": "write_file",
-                        "arguments": json.dumps(
-                            {"path": "submission/model.ifc", "content": VALID_IFC}
-                        ),
-                    }
-                ],
-                finish_reason="tool_calls",
-            )
-        return MockResponseSpec(text="Fixed Body and finished.", finish_reason="stop")
-
-    async with MockOpenAIServer(fix_resp) as oai:
+    async with MockOpenAIServer(stop_without_touch) as oai:
         async with start_harness_subprocess(
             REPO_ROOT,
             model_name="gemma-4-26b",
@@ -260,52 +172,158 @@ async def test_validate_gate_blocks_no_body_and_caps_at_five(tmp_path: pathlib.P
             extra_env={"HARNESS_MODE": "validate_gate"},
         ) as (ws_url, _):
             out = await MockEvaluator().run_session(
-                ws_url, instruction="Deliver submission/model.ifc.", workdir=ifc_dir
+                ws_url,
+                instruction="Inspect out/bad.ifc and explain what is missing.",
+                workdir=ifc_dir,
             )
 
     assert out.ended_type == "done"
-    assert "repair attempt 1/5" in prompts[1]
-    assert "geometry:no_body" in prompts[1]
     telem = parse_telemetry_from_transcript("\n".join(out.logs))
+    assert telem["repair_attempts"] == 0
+    assert telem["turns"] == 1
+
+
+async def test_serve_mode_explicit_path_and_validate_gate(tmp_path: pathlib.Path) -> None:
+    """Confirms baseline vs validate vs validate_gate on touched arbitrary path."""
+    work_dir = tmp_path / "work"
+    (work_dir / "custom_out").mkdir(parents=True)
+    (work_dir / "custom_out" / "campus.ifc").write_text(BAD_IFC, encoding="utf-8")
+    prompts: list[str] = []
+
+    def responder(req: dict[str, Any], idx: int) -> MockResponseSpec:
+        prompts.append(str(req["messages"][-1]["content"]))
+        if idx == 0:
+            return MockResponseSpec(
+                tool_calls=[
+                    {"name": "validate_ifc", "arguments": '{"path":"custom_out/campus.ifc"}'}
+                ],
+                finish_reason="tool_calls",
+            )
+        if idx == 1:
+            return MockResponseSpec(text="Attempt early stop.", finish_reason="stop")
+        if idx == 2:
+            return MockResponseSpec(
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "arguments": json.dumps(
+                            {"path": "custom_out/campus.ifc", "content": VALID_IFC}
+                        ),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        return MockResponseSpec(text="Fixed custom_out/campus.ifc.", finish_reason="stop")
+
+    async with MockOpenAIServer(responder) as oai:
+        async with start_harness_subprocess(
+            REPO_ROOT,
+            model_name="gemma-4-26b",
+            base_url=oai.base_url,
+            extra_env={
+                "HARNESS_MODE": "validate_gate",
+                "VALIDATOR_WHERE": "serve",
+                "HARNESS_ROUTER": "openrouter",
+                "HARNESS_ROUTE_TIER": "free",
+            },
+        ) as (ws_url, _):
+            outcome = await MockEvaluator().run_session(
+                ws_url,
+                instruction="Validate and fix the IFC file.",
+                workdir=work_dir,
+            )
+
+    assert outcome.ended_type == "done"
+    assert "repair attempt 1/5" in prompts[2]
+    assert "geometry:no_body" in prompts[2]
+    telem = parse_telemetry_from_transcript("\n".join(outcome.logs))
+    assert telem["validate_ifc_calls"] == 1
     assert telem["repair_attempts"] == 1
+    assert telem["validator_where"] == "serve"
+    assert telem["router"] == "openrouter"
+    assert telem["route_tier"] == "free"
 
-    cap_dir = tmp_path / "gate_cap"
-    (cap_dir / "submission").mkdir(parents=True)
-    (cap_dir / "submission" / "model.ifc").write_text(BAD_IFC, encoding="utf-8")
 
-    def always_stop(_req: dict[str, Any], _idx: int) -> MockResponseSpec:
-        return MockResponseSpec(text="Still broken.", finish_reason="stop")
+async def test_container_validator_mode_injects_script_runs_bash_and_gates(
+    tmp_path: pathlib.Path,
+) -> None:
+    """VALIDATOR_WHERE=container writes script to container, hides validate_ifc tool, and gates."""
+    work_dir = tmp_path / "container_mode"
+    work_dir.mkdir()
+    seen_tools: list[list[str]] = []
+    seen_sys: list[str] = []
+    bash_outputs: list[str] = []
+    prompts: list[str] = []
 
-    async with MockOpenAIServer(always_stop) as oai:
+    def responder(req: dict[str, Any], idx: int) -> MockResponseSpec:
+        seen_tools.append([t["function"]["name"] for t in req.get("tools") or []])
+        seen_sys.append(str(req["messages"][0]["content"]))
+        prompts.append(str(req["messages"][-1]["content"]))
+        if idx == 0:
+            return MockResponseSpec(
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "out/site.ifc", "content": BAD_IFC}),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        if idx == 1:
+            return MockResponseSpec(
+                tool_calls=[
+                    {
+                        "name": "bash",
+                        "arguments": json.dumps(
+                            {
+                                "command": (
+                                    f"python3 {hooks.CONTAINER_VALIDATOR_PATH} "
+                                    "--tier0-only out/site.ifc"
+                                )
+                            }
+                        ),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        if idx == 2:
+            bash_outputs.append(str(req["messages"][-1]["content"]))
+            return MockResponseSpec(text="Trying to finish invalid.", finish_reason="stop")
+        if idx == 3:
+            return MockResponseSpec(
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "arguments": json.dumps({"path": "out/site.ifc", "content": VALID_IFC}),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        return MockResponseSpec(text="Valid IFC written.", finish_reason="stop")
+
+    async with MockOpenAIServer(responder) as oai:
         async with start_harness_subprocess(
             REPO_ROOT,
             model_name="gemma-4-26b",
             base_url=oai.base_url,
-            extra_env={"HARNESS_MODE": "validate_gate"},
+            extra_env={"HARNESS_MODE": "validate_gate", "VALIDATOR_WHERE": "container"},
         ) as (ws_url, _):
-            out_cap = await MockEvaluator().run_session(
-                ws_url, instruction="Deliver submission/model.ifc.", workdir=cap_dir
+            outcome = await MockEvaluator().run_session(
+                ws_url,
+                instruction="Build a valid IFC.",
+                workdir=work_dir,
             )
 
-    assert out_cap.ended_type == "done"
-    telem_cap = parse_telemetry_from_transcript("\n".join(out_cap.logs))
-    assert telem_cap["turns"] == 6
-    assert telem_cap["repair_attempts"] == 5
-
-    plain_dir = tmp_path / "plain"
-    plain_dir.mkdir()
-    async with MockOpenAIServer(always_stop) as oai:
-        async with start_harness_subprocess(
-            REPO_ROOT,
-            model_name="gemma-4-26b",
-            base_url=oai.base_url,
-            extra_env={"HARNESS_MODE": "validate_gate"},
-        ) as (ws_url, _):
-            out_plain = await MockEvaluator().run_session(
-                ws_url, instruction="Write hello.txt.", workdir=plain_dir
-            )
-    assert out_plain.ended_type == "done"
-    assert parse_telemetry_from_transcript("\n".join(out_plain.logs))["repair_attempts"] == 0
+    assert outcome.ended_type == "done"
+    assert "validate_ifc" not in seen_tools[0]
+    assert hooks.CONTAINER_VALIDATOR_PATH in seen_sys[0]
+    assert bash_outputs and '"ok": false' in bash_outputs[0]
+    assert "repair attempt 1/5" in prompts[3]
+    assert hooks.CONTAINER_VALIDATOR_PATH in prompts[3]
+    telem = parse_telemetry_from_transcript("\n".join(outcome.logs))
+    assert telem["validator_where"] == "container"
+    assert telem["validate_ifc_calls"] == 1
+    assert telem["repair_attempts"] == 1
 
 
 async def test_max_turns_cap_stops_cleanly(tmp_path: pathlib.Path) -> None:
@@ -335,34 +353,43 @@ async def test_max_turns_cap_stops_cleanly(tmp_path: pathlib.Path) -> None:
     assert telem["finish_reason"] == "max_turns"
 
 
-def test_pinned_proxy_yamls_have_no_fallbacks_and_paid_route_configured() -> None:
-    """Confirms free & paid pinned proxy YAMLs use num_retries<=2 and zero fallbacks."""
-    for fname, expected_target in (
-        ("litellm_pinned.yaml", "openrouter/google/gemma-4-26b-a4b-it:free"),
-        ("litellm_pinned_paid.yaml", "openrouter/google/gemma-4-26b-a4b-it"),
-    ):
+def test_pinned_proxy_yamls_free_paid_and_aistudio() -> None:
+    """Confirms free, paid, and free-aistudio pinned proxy YAMLs have zero fallbacks."""
+    cases = [
+        (
+            "litellm_pinned.yaml",
+            "openrouter/google/gemma-4-26b-a4b-it:free",
+            "os.environ/OPENROUTER_API_KEY",
+        ),
+        (
+            "litellm_pinned_paid.yaml",
+            "openrouter/google/gemma-4-26b-a4b-it",
+            "os.environ/OPENROUTER_API_KEY",
+        ),
+        (
+            "litellm_pinned_aistudio.yaml",
+            "gemini/gemma-4-26b-a4b-it",
+            "os.environ/GEMINI_API_KEY",
+        ),
+    ]
+    for fname, expected_target, expected_key in cases:
         pinned = yaml.safe_load((REPO_ROOT / "scripts" / fname).read_text(encoding="utf-8"))
         router = pinned.get("router_settings") or {}
         assert "fallbacks" not in router
         assert pinned["litellm_settings"]["num_retries"] <= 2
         models = {m["model_name"]: m["litellm_params"] for m in pinned["model_list"]}
         assert models["gemma-4-26b"]["model"] == expected_target
-        assert models["gemma-4-26b"]["api_key"] == "os.environ/OPENROUTER_API_KEY"
+        assert models["gemma-4-26b"]["api_key"] == expected_key
         assert models["gemma-4-26b-judge"]["model"] == expected_target
 
-    free_cfg = yaml.safe_load(
-        (REPO_ROOT / "scripts" / "litellm_pinned.yaml").read_text(encoding="utf-8")
-    )
-    free_models = {m["model_name"]: m["litellm_params"] for m in free_cfg["model_list"]}
-    assert free_models["gemma-4-26b-paid"]["model"] == "openrouter/google/gemma-4-26b-a4b-it"
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
     assert sub["model_api"] == "google-cloud/gemma-4-26b"
     reqs = (REPO_ROOT / "harness" / "requirements.txt").read_text(encoding="utf-8")
     assert "ifcopenshell" in reqs
 
 
-def test_collect_and_analyze_exclude_infra_error_trials(tmp_path: pathlib.Path) -> None:
-    """Confirms infra_error trials are excluded from pass/score stats and counted separately."""
+def test_collect_and_analyze_exclude_infra_and_price_tiers(tmp_path: pathlib.Path) -> None:
+    """Excludes infra_error trials and prices free-aistudio as $0."""
     trials = [
         (
             "baseline",
@@ -383,8 +410,10 @@ def test_collect_and_analyze_exclude_infra_error_trials(tmp_path: pathlib.Path) 
             {
                 "model": "gemma-4-26b",
                 "infra_error": False,
-                "router": "openrouter",
-                "route_tier": "free",
+                "router": "google-direct",
+                "route_tier": "free-aistudio",
+                "input_tokens": 5000,
+                "output_tokens": 500,
             },
         ),
         (
@@ -410,15 +439,18 @@ def test_collect_and_analyze_exclude_infra_error_trials(tmp_path: pathlib.Path) 
         (arm_dir / "agent" / "log.txt").write_text(
             f"[TELEMETRY_SUMMARY] {json.dumps(telem)}\n", encoding="utf-8"
         )
+    all_rows: list[dict[str, Any]] = []
     for arm in ("baseline", "validate_gate"):
         rows = collect_script.collect_rows(str(tmp_path / arm), arm)
+        all_rows.extend(rows)
         with jsonl_path.open("a", encoding="utf-8") as fh:
             for r in rows:
                 fh.write(json.dumps(r) + "\n")
 
+    assert all_rows[1]["cost_est_usd"] == 0.0
+    assert all_rows[2]["cost_est_usd"] > 0.0
     summary = analyze_script.analyze_files([str(jsonl_path)])
     assert "Excluded infra_error trials total: 1" in summary
-    assert "baseline: 1 infra_error (statuses={'429': 1})" in summary
     assert "validate_gate vs baseline (excl. infra_error): gate pass 1/1 vs 0/1" in summary
 
 

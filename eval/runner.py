@@ -429,7 +429,11 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     skip_preflight = bool(getattr(args, "skip_preflight", False))
     route_tier = str(getattr(args, "route_tier", "free"))
     min_free_requests = int(getattr(args, "min_free_requests", 60))
-    if not skip_preflight and env_values.get("OPENROUTER_API_KEY"):
+    if (
+        not skip_preflight
+        and route_tier != "free-aistudio"
+        and env_values.get("OPENROUTER_API_KEY")
+    ):
         try:
             check_openrouter_key_quota(
                 env_values["OPENROUTER_API_KEY"],
@@ -631,7 +635,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--route-tier",
-        choices=("free", "paid"),
+        choices=("free", "paid", "free-aistudio"),
         default="free",
         help="OpenRouter routing tier for quota preflight (default: free).",
     )

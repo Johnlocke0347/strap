@@ -34,6 +34,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import tempfile
 import types
@@ -908,6 +909,7 @@ class Agent:
     self.telemetry = telemetry.SessionTelemetry(
         model=self.model,
         harness_mode=self.hooks.mode,
+        validator_where=self.hooks.validator_where,
         router=router,
         route_tier=route_tier,
     )
@@ -1702,7 +1704,10 @@ class Agent:
             "write_file": self.write_file,
             "edit_file": self.edit_file,
         }
-        if self.hooks.mode in ("validate", "validate_gate"):
+        if (
+            self.hooks.mode in ("validate", "validate_gate")
+            and self.hooks.validator_where == "serve"
+        ):
           handlers["validate_ifc"] = self.validate_ifc
         handler = handlers.get(name)
         out = (
@@ -1721,7 +1726,7 @@ class Agent:
     ) as exc:
       out = f"error: {type(exc).__name__}: {exc}"
     return await self.hooks.on_tool_result(
-        self.session, orig_name, orig_args, out
+        self.session, orig_name, orig_args, out, telemetry=self.telemetry
     )
 
   def path(self, path: str) -> str:
@@ -1829,20 +1834,31 @@ class Agent:
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   async def _run_ifc_validation(
-      self, path: str = "submission/model.ifc", *, count_tool_call: bool
+      self, path: str, *, count_tool_call: bool
   ) -> tuple[dict[str, Any], str]:
     """Reads `path` via taskbridge `read_file` and runs Tier 0+1 IFC validation."""
     if count_tool_call:
       self.telemetry.record_validate_ifc()
-    target = (
-        path.strip()
-        if isinstance(path, str) and path.strip()
-        else "submission/model.ifc"
-    )
+    target = path.strip() if isinstance(path, str) else ""
+    if not target:
+      rep: dict[str, Any] = {
+          "file": "",
+          "ok": False,
+          "n_entities": 0,
+          "errors": [
+              {
+                  "code": "path:missing",
+                  "detail": "Explicit non-empty path argument is required.",
+              }
+          ],
+          "warnings": [],
+          "tier1_ifcopenshell": "skipped",
+      }
+      return rep, json.dumps(rep, indent=1)
     try:
       data = await self.session.read_file(self.path(target))
     except taskbridge.TaskError as exc:
-      rep: dict[str, Any] = {
+      rep = {
           "file": target,
           "ok": False,
           "n_entities": 0,
@@ -1868,15 +1884,50 @@ class Agent:
           os.unlink(tmp_path)
     return rep, json.dumps(rep, indent=1)
 
-  async def validate_ifc(self, path: str = "submission/model.ifc") -> str:
-    """Validates an IFC file from the task container using Tier 0 + Tier 1 checks."""
+  async def _run_container_ifc_validation(self, path: str) -> dict[str, Any]:
+    """Runs the injected Tier-0 validator inside the task container via exec."""
+    target = path.strip() if isinstance(path, str) else ""
+    if not target:
+      return {
+          "file": "",
+          "ok": False,
+          "errors": [{"code": "path:missing", "detail": "Explicit path required."}],
+      }
+    cmd = (
+        f"python3 {shlex.quote(hooks.CONTAINER_VALIDATOR_PATH)} "
+        f"--tier0-only {shlex.quote(self.path(target))}"
+    )
+    res = await self.session.exec(cmd, timeout_sec=60)
+    raw_out = str(res.get("output") or "").strip()
+    start = raw_out.find("{")
+    if start != -1:
+      try:
+        parsed = json.loads(raw_out[start:])
+        if isinstance(parsed, dict):
+          parsed["file"] = target
+          return parsed
+      except ValueError:
+        pass
+    return {
+        "file": target,
+        "ok": False,
+        "errors": [
+            {
+                "code": "container_validator:error",
+                "detail": raw_out[:300] or f"exit_code={res.get('exit_code')}",
+            }
+        ],
+    }
+
+  async def validate_ifc(self, path: str = "") -> str:
+    """Validates an IFC file at explicit `path` from the task container."""
     _, text = await self._run_ifc_validation(path, count_tool_call=True)
     return text
 
-  async def _gate_validate_ifc(
-      self, path: str = "submission/model.ifc"
-  ) -> dict[str, Any]:
-    """Runs IFC validation for `validate_gate` without incrementing agent tool calls."""
+  async def _gate_validate_ifc(self, path: str) -> dict[str, Any]:
+    """Runs IFC validation for `validate_gate` in serve or container mode."""
+    if self.hooks.validator_where == "container":
+      return await self._run_container_ifc_validation(path)
     rep, _ = await self._run_ifc_validation(path, count_tool_call=False)
     return rep
 

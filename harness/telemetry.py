@@ -17,6 +17,7 @@ class SessionTelemetry:
 
     model: str
     harness_mode: str = "baseline"
+    validator_where: str = "serve"
     router: str = "unknown"
     route_tier: str = "unknown"
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
@@ -112,6 +113,7 @@ class SessionTelemetry:
             "router": self.router,
             "route_tier": self.route_tier,
             "harness_mode": self.harness_mode,
+            "validator_where": self.validator_where,
             "wall_time_sec": self.wall_time_sec(),
             "turns": self.turns,
             "tool_calls_total": self.tool_calls_total,

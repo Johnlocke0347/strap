@@ -587,11 +587,16 @@ def autofix(text: str) -> tuple[str, list[str]]:
     return text, log
 
 
-def report(path: str, display_path: str | None = None) -> dict[str, Any]:
+def report(
+    path: str,
+    display_path: str | None = None,
+    *,
+    tier0_only: bool = False,
+) -> dict[str, Any]:
     """Validates an IFC file and returns the structured JSON-serializable report."""
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
     errs, warns, ents = check_tier0(text, collapse_errs=False)
-    t1 = check_tier1(path)
+    t1 = None if tier0_only else check_tier1(path)
     if isinstance(t1, dict):
         if t1.get("opens") is False and not any(c == "tier1:open_failed" for c, _ in errs):
             errs.append(("tier1:open_failed", str(t1.get("detail") or "ifcopenshell.open failed")))
@@ -599,14 +604,12 @@ def report(path: str, display_path: str | None = None) -> dict[str, Any]:
         seen_pairs = set(errs)
         seen_codes = {c for c, _ in errs}
         for code, detail in t1_extract:
-            # Avoid duplicating generic Tier 0 no_body when Tier 0 already flagged it
             if code in ("geometry:no_body", "units:no_length_unit") and code in seen_codes:
                 continue
             if (code, detail) not in seen_pairs:
                 errs.append((code, detail))
                 seen_pairs.add((code, detail))
                 seen_codes.add(code)
-        errs = collapse(errs)
     errs = collapse(errs)
     warns = collapse(warns)
     return {
@@ -619,18 +622,34 @@ def report(path: str, display_path: str | None = None) -> dict[str, Any]:
     }
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("Usage: python -m harness.ifc_validate <model.ifc> [--autofix out.ifc]")
-    target = sys.argv[1]
-    if "--autofix" in sys.argv:
-        out_path = sys.argv[sys.argv.index("--autofix") + 1]
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint supporting `--autofix out.ifc` and `--tier0-only`."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    tier0_only = "--tier0-only" in args
+    args = [a for a in args if a != "--tier0-only"]
+    autofix_out: str | None = None
+    if "--autofix" in args:
+        idx = args.index("--autofix")
+        if idx + 1 >= len(args):
+            sys.exit("Missing output path after --autofix")
+        autofix_out = args[idx + 1]
+        del args[idx : idx + 2]
+    if len(args) != 1:
+        sys.exit(
+            "Usage: python -m harness.ifc_validate <file.ifc> [--tier0-only] [--autofix out.ifc]"
+        )
+    target = args[0]
+    if autofix_out is not None:
         fixed_text, fix_log = autofix(
             pathlib.Path(target).read_text(encoding="utf-8", errors="replace")
         )
-        pathlib.Path(out_path).write_text(fixed_text, encoding="utf-8")
+        pathlib.Path(autofix_out).write_text(fixed_text, encoding="utf-8")
         print("autofix:", fix_log)
-        target = out_path
-    rep = report(target)
+        target = autofix_out
+    rep = report(target, tier0_only=tier0_only)
     print(json.dumps(rep, indent=1))
-    sys.exit(0 if rep["ok"] else 1)
+    return 0 if rep["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

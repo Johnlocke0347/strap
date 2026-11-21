@@ -80,7 +80,7 @@ def _rates_for_model(
     router: str = "unknown",
     route_tier: str = "unknown",
 ) -> tuple[float, float, float]:
-    if route_tier == "free":
+    if route_tier.startswith("free"):
         return (0.0, 0.0, 0.0)
     if "gemma" in (model or "").lower():
         if router == "openrouter" and route_tier == "paid":
@@ -167,6 +167,7 @@ def collect_rows(runs_dir: str, arm: str) -> list[dict[str, Any]]:
                 "response_models_seen": telem.get("response_models_seen") or [],
                 "router": router,
                 "route_tier": route_tier,
+                "validator_where": telem.get("validator_where"),
                 "infra_error": telem_infra,
                 "infra_error_status": infra_status,
                 "infra_error_detail": telem.get("infra_error_detail"),

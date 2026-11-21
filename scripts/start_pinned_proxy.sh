@@ -28,12 +28,24 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "$ROUTE" in
   free)
     CONFIG_PATH="$SCRIPT_DIR/litellm_pinned.yaml"
+    HARNESS_ROUTER="openrouter"
+    HARNESS_ROUTE_TIER="free"
+    NEED_KEY="OPENROUTER_API_KEY"
     ;;
   paid)
     CONFIG_PATH="$SCRIPT_DIR/litellm_pinned_paid.yaml"
+    HARNESS_ROUTER="openrouter"
+    HARNESS_ROUTE_TIER="paid"
+    NEED_KEY="OPENROUTER_API_KEY"
+    ;;
+  free-aistudio)
+    CONFIG_PATH="$SCRIPT_DIR/litellm_pinned_aistudio.yaml"
+    HARNESS_ROUTER="google-direct"
+    HARNESS_ROUTE_TIER="free-aistudio"
+    NEED_KEY="GEMINI_API_KEY"
     ;;
   *)
-    echo "Unsupported --route '$ROUTE' (expected 'free' or 'paid')" >&2
+    echo "Unsupported --route '$ROUTE' (expected 'free', 'paid', or 'free-aistudio')" >&2
     exit 2
     ;;
 esac
@@ -51,14 +63,16 @@ fi
 cat > "$ENV_FILE" <<ENVEOF
 MODEL_PROXY_URL=http://localhost:${PORT}
 MODEL_PROXY_KEY=${MODEL_PROXY_KEY}
-OPENROUTER_ROUTE=${ROUTE}
+HARNESS_ROUTER=${HARNESS_ROUTER}
+HARNESS_ROUTE_TIER=${HARNESS_ROUTE_TIER}
 ENVEOF
 chmod 600 "$ENV_FILE"
 
 export OPENROUTER_API_KEY="$(printf '%s' "${OPENROUTER_API_KEY:-}" | tr -d '[:space:]')"
+export GEMINI_API_KEY="$(printf '%s' "${GEMINI_API_KEY:-}" | tr -d '[:space:]')"
 export MODEL_PROXY_KEY
-if [[ -z "$OPENROUTER_API_KEY" ]]; then
-  echo "OPENROUTER_API_KEY is required in the environment." >&2
+if [[ -z "${!NEED_KEY:-}" ]]; then
+  echo "${NEED_KEY} is required in the environment for --route ${ROUTE}." >&2
   exit 1
 fi
 

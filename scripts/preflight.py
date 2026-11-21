@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-proxy", action="store_true", help="Send one tiny proxy completion")
     ap.add_argument("--all", action="store_true", help="Run both quota and proxy checks")
     ap.add_argument("--model", default="gemma-4-26b", help="Model name sent to proxy")
-    ap.add_argument("--route-tier", choices=("free", "paid"), default="free")
+    ap.add_argument("--route-tier", choices=("free", "paid", "free-aistudio"), default="free")
     ap.add_argument("--min-free-requests", type=int, default=60)
     ap.add_argument(
         "--smoke",
@@ -189,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         run_proxy = True
 
     try:
-        if run_quota:
+        if run_quota and args.route_tier != "free-aistudio":
             check_openrouter_key_quota(
                 env_values.get("OPENROUTER_API_KEY", ""),
                 min_free_requests=args.min_free_requests,
