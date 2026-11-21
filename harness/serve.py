@@ -93,6 +93,8 @@ def get_router_info() -> tuple[str, str]:
     ).lower()
     if "generativelanguage.googleapis.com" in base or "aiplatform.googleapis.com" in base:
       router = "google-direct"
+    elif "cerebras.ai" in base:
+      router = "cerebras"
     elif "openrouter.ai" in base:
       router = "openrouter"
     else:

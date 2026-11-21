@@ -354,36 +354,62 @@ async def test_max_turns_cap_stops_cleanly(tmp_path: pathlib.Path) -> None:
 
 
 def test_pinned_proxy_yamls_free_paid_and_aistudio() -> None:
-    """Confirms free, paid, and free-aistudio pinned proxy YAMLs have zero fallbacks."""
+    """Confirms pinned proxy YAMLs (including Cerebras) have no fallbacks & valid submission."""
     cases = [
         (
             "litellm_pinned.yaml",
+            "gemma-4-26b",
+            "gemma-4-26b-judge",
             "openrouter/google/gemma-4-26b-a4b-it:free",
             "os.environ/OPENROUTER_API_KEY",
+            2,
         ),
         (
             "litellm_pinned_paid.yaml",
+            "gemma-4-26b",
+            "gemma-4-26b-judge",
             "openrouter/google/gemma-4-26b-a4b-it",
             "os.environ/OPENROUTER_API_KEY",
+            2,
         ),
         (
             "litellm_pinned_aistudio.yaml",
+            "gemma-4-26b",
+            "gemma-4-26b-judge",
             "gemini/gemma-4-26b-a4b-it",
             "os.environ/GEMINI_API_KEY",
+            2,
+        ),
+        (
+            "litellm_pinned_cerebras.yaml",
+            "gpt-oss-120b",
+            "gpt-oss-120b-judge",
+            "cerebras/gpt-oss-120b",
+            "os.environ/CEREBRAS_API_KEY",
+            4,
         ),
     ]
-    for fname, expected_target, expected_key in cases:
+    for fname, alias, judge_alias, expected_target, expected_key, max_retries in cases:
         pinned = yaml.safe_load((REPO_ROOT / "scripts" / fname).read_text(encoding="utf-8"))
         router = pinned.get("router_settings") or {}
         assert "fallbacks" not in router
-        assert pinned["litellm_settings"]["num_retries"] <= 2
+        assert pinned["litellm_settings"]["num_retries"] <= max_retries
         models = {m["model_name"]: m["litellm_params"] for m in pinned["model_list"]}
-        assert models["gemma-4-26b"]["model"] == expected_target
-        assert models["gemma-4-26b"]["api_key"] == expected_key
-        assert models["gemma-4-26b-judge"]["model"] == expected_target
+        assert models[alias]["model"] == expected_target
+        assert models[alias]["api_key"] == expected_key
+        assert models[judge_alias]["model"] == expected_target
+
+    cerebras_cfg = yaml.safe_load(
+        (REPO_ROOT / "scripts" / "litellm_pinned_cerebras.yaml").read_text(encoding="utf-8")
+    )
+    c_params = cerebras_cfg["model_list"][0]["litellm_params"]
+    assert c_params["rpm"] == 5
+    assert c_params["tpm"] == 30000
+    assert c_params["extra_headers"]["X-Cerebras-3rd-Party-Integration"] == "litellm"
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
-    assert sub["model_api"] == "google-cloud/gemma-4-26b"
+    assert sub["model_api"] == "google-cloud/gpt-oss-120b"
+    assert sub["env"]["COMPACT_AT_TOKENS"] == "48000"
     reqs = (REPO_ROOT / "harness" / "requirements.txt").read_text(encoding="utf-8")
     assert "ifcopenshell" in reqs
 

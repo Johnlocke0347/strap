@@ -44,18 +44,26 @@ case "$ROUTE" in
     HARNESS_ROUTE_TIER="free-aistudio"
     NEED_KEY="GEMINI_API_KEY"
     ;;
+  cerebras|free-cerebras)
+    CONFIG_PATH="$SCRIPT_DIR/litellm_pinned_cerebras.yaml"
+    HARNESS_ROUTER="cerebras"
+    HARNESS_ROUTE_TIER="free-cerebras"
+    NEED_KEY="CEREBRAS_API_KEY"
+    ;;
   *)
-    echo "Unsupported --route '$ROUTE' (expected 'free', 'paid', or 'free-aistudio')" >&2
+    echo "Unsupported --route '$ROUTE' (expected 'free', 'paid', 'free-aistudio', or 'free-cerebras')" >&2
     exit 2
     ;;
 esac
 
-if [[ -f "$ENV_FILE" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
-fi
+for candidate_env in "$HOME/.env" "$SCRIPT_DIR/../.env" "$ENV_FILE"; do
+  if [[ -f "$candidate_env" ]]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$candidate_env"
+    set +a
+  fi
+done
 
 if [[ -z "${MODEL_PROXY_KEY:-}" ]]; then
   MODEL_PROXY_KEY="$(python3 -c 'import secrets; print("sk-ple-" + secrets.token_hex(16))')"
@@ -70,6 +78,7 @@ chmod 600 "$ENV_FILE"
 
 export OPENROUTER_API_KEY="$(printf '%s' "${OPENROUTER_API_KEY:-}" | tr -d '[:space:]')"
 export GEMINI_API_KEY="$(printf '%s' "${GEMINI_API_KEY:-}" | tr -d '[:space:]')"
+export CEREBRAS_API_KEY="$(printf '%s' "${CEREBRAS_API_KEY:-}" | tr -d '[:space:]')"
 export MODEL_PROXY_KEY
 if [[ -z "${!NEED_KEY:-}" ]]; then
   echo "${NEED_KEY} is required in the environment for --route ${ROUTE}." >&2

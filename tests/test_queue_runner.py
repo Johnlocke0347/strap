@@ -14,18 +14,38 @@ from scripts import queue_runner
 
 
 def test_interleaved_queue_order_five_per_arm() -> None:
-    """Confirms 5 trials/arm interleave baseline, validate, validate_gate round-robin."""
+    """Confirms validate/validate_gate use container and optional validate_serve is LAST."""
     q = queue_runner.build_interleaved_queue()
     assert len(q) == 15
-    assert [(x["run_id"], x["arm"]) for x in q[:6]] == [
-        (1, "baseline"),
-        (1, "validate"),
-        (1, "validate_gate"),
-        (2, "baseline"),
-        (2, "validate"),
-        (2, "validate_gate"),
+    assert [(x["run_id"], x["arm"], x["validator_where"]) for x in q[:6]] == [
+        (1, "baseline", "serve"),
+        (1, "validate", "container"),
+        (1, "validate_gate", "container"),
+        (2, "baseline", "serve"),
+        (2, "validate", "container"),
+        (2, "validate_gate", "container"),
     ]
     assert all(x["status"] == "pending" for x in q)
+
+    q_with_serve = queue_runner.build_interleaved_queue(
+        arms=("validate_serve", "baseline", "validate", "validate_gate"),
+        trials_per_arm=2,
+    )
+    assert len(q_with_serve) == 8
+    actual_order = [
+        (x["run_id"], x["arm"], x["harness_mode"], x["validator_where"])
+        for x in q_with_serve
+    ]
+    assert actual_order == [
+        (1, "baseline", "baseline", "serve"),
+        (1, "validate", "validate", "container"),
+        (1, "validate_gate", "validate_gate", "container"),
+        (2, "baseline", "baseline", "serve"),
+        (2, "validate", "validate", "container"),
+        (2, "validate_gate", "validate_gate", "container"),
+        (1, "validate_serve", "validate", "serve"),
+        (2, "validate_serve", "validate", "serve"),
+    ]
 
 
 def test_queue_quota_gate_429_15min_and_three_failures_until_midnight(
@@ -159,26 +179,29 @@ def test_queue_resumes_interrupted_in_progress_trial(tmp_path: pathlib.Path) -> 
 
 
 def test_queue_dry_run_mock_executes_real_harnesses(tmp_path: pathlib.Path) -> None:
-    """Runs `--dry-run-mock` end-to-end across interleaved arms with collect_results."""
+    """Runs `--dry-run-mock` across container arms plus optional trailing `validate_serve`."""
     state_dir = tmp_path / "dry"
     rc = queue_runner.main(
         [
             "--dry-run-mock",
             "--trials-per-arm",
             "1",
+            "--include-validate-serve",
             "--state-dir",
             str(state_dir),
         ]
     )
     assert rc == 0
     state = json.loads((state_dir / "queue_state.json").read_text(encoding="utf-8"))
-    assert len(state["queue"]) == 3
-    assert [x["arm"] for x in state["queue"]] == ["baseline", "validate", "validate_gate"]
+    assert len(state["queue"]) == 4
+    expected_arms = ["baseline", "validate", "validate_gate", "validate_serve"]
+    assert [x["arm"] for x in state["queue"]] == expected_arms
     assert all(x["status"] == "completed" for x in state["queue"])
     trials = [
         json.loads(ln)
         for ln in (state_dir / "trials.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert len(trials) == 3
-    assert [t["arm"] for t in trials] == ["baseline", "validate", "validate_gate"]
-    assert all(t["model_returned"] == "gemma-4-26b" for t in trials)
+    assert len(trials) == 4
+    assert [t["arm"] for t in trials] == expected_arms
+    assert [t["validator_where"] for t in trials] == ["serve", "container", "container", "serve"]
+    assert all(t["model_returned"] == "gpt-oss-120b" for t in trials)

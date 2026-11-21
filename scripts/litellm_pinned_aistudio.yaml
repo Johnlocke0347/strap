@@ -4,10 +4,12 @@ model_list:
     litellm_params:
       model: gemini/gemma-4-26b-a4b-it
       api_key: os.environ/GEMINI_API_KEY
+      additional_drop_params: ["reasoning_effort"]
   - model_name: gemma-4-26b-judge
     litellm_params:
       model: gemini/gemma-4-26b-a4b-it
       api_key: os.environ/GEMINI_API_KEY
+      additional_drop_params: ["reasoning_effort"]
 
 litellm_settings:
   drop_params: true

@@ -431,7 +431,7 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
     min_free_requests = int(getattr(args, "min_free_requests", 60))
     if (
         not skip_preflight
-        and route_tier != "free-aistudio"
+        and route_tier in ("free", "paid")
         and env_values.get("OPENROUTER_API_KEY")
     ):
         try:
@@ -635,7 +635,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--route-tier",
-        choices=("free", "paid", "free-aistudio"),
+        choices=("free", "paid", "free-aistudio", "free-cerebras"),
         default="free",
         help="OpenRouter routing tier for quota preflight (default: free).",
     )

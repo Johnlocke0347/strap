@@ -25,6 +25,20 @@ from scripts import collect_results as collect_script  # noqa: E402
 from scripts import preflight as preflight_script  # noqa: E402
 
 DEFAULT_ARMS: tuple[str, ...] = ("baseline", "validate", "validate_gate")
+OPTIONAL_EXTRA_ARM: str = "validate_serve"
+
+
+def resolve_arm_config(arm: str) -> tuple[str, str]:
+    """Maps a queue arm label to `(harness_mode, validator_where)`."""
+    mapping = {
+        "baseline": ("baseline", "serve"),
+        "validate": ("validate", "container"),
+        "validate_gate": ("validate_gate", "container"),
+        "validate_serve": ("validate", "serve"),
+    }
+    if arm not in mapping:
+        raise ValueError(f"Unsupported queue arm {arm!r}; expected one of {tuple(mapping)}")
+    return mapping[arm]
 DEFAULT_TASK: str = "data-center-site-model"
 DEFAULT_TRIALS_PER_ARM: int = 5
 DEFAULT_MIN_FREE_REQUESTS: int = 40
@@ -54,23 +68,33 @@ def build_interleaved_queue(
     trials_per_arm: int = DEFAULT_TRIALS_PER_ARM,
     task: str = DEFAULT_TASK,
 ) -> list[dict[str, Any]]:
-    """Builds round-robin interleaved pending trial queue across arms."""
+    """Builds round-robin interleaved queue, always placing `validate_serve` LAST."""
+    primary_arms = [a for a in arms if a != OPTIONAL_EXTRA_ARM]
+    tail_arms = [a for a in arms if a == OPTIONAL_EXTRA_ARM]
     queue: list[dict[str, Any]] = []
+
+    def _make_item(arm: str, run_id: int) -> dict[str, Any]:
+        harness_mode, validator_where = resolve_arm_config(arm)
+        return {
+            "trial_id": f"{arm}__{task}__r{run_id}",
+            "arm": arm,
+            "harness_mode": harness_mode,
+            "validator_where": validator_where,
+            "run_id": run_id,
+            "task": task,
+            "status": "pending",
+            "attempts": 0,
+            "last_status": None,
+            "last_error": None,
+            "run_dir": None,
+        }
+
     for run_id in range(1, trials_per_arm + 1):
-        for arm in arms:
-            queue.append(
-                {
-                    "trial_id": f"{arm}__{task}__r{run_id}",
-                    "arm": arm,
-                    "run_id": run_id,
-                    "task": task,
-                    "status": "pending",
-                    "attempts": 0,
-                    "last_status": None,
-                    "last_error": None,
-                    "run_dir": None,
-                }
-            )
+        for arm in primary_arms:
+            queue.append(_make_item(arm, run_id))
+    for run_id in range(1, trials_per_arm + 1):
+        for arm in tail_arms:
+            queue.append(_make_item(arm, run_id))
     return queue
 
 
@@ -176,6 +200,7 @@ def _prepare_arm_clone(
     clone_root: pathlib.Path,
     router: str,
     route_tier: str,
+    harness_mode: str,
     validator_where: str,
 ) -> pathlib.Path:
     arm_dir = clone_root / arm
@@ -192,7 +217,7 @@ def _prepare_arm_clone(
     txt = txt.replace("name: ple-agent-harness", f"name: {sub_name}", 1)
     txt = txt.replace(
         '  HARNESS_MODE: "baseline"',
-        f'  HARNESS_MODE: "{arm}"\n'
+        f'  HARNESS_MODE: "{harness_mode}"\n'
         f'  VALIDATOR_WHERE: "{validator_where}"\n'
         f'  HARNESS_ROUTER: "{router}"\n'
         f'  HARNESS_ROUTE_TIER: "{route_tier}"',
@@ -223,13 +248,20 @@ def default_live_trial_executor(
     arm = str(item["arm"])
     trial_id = str(item["trial_id"])
     task = str(item["task"])
+    harness_mode, resolved_where = resolve_arm_config(arm)
+    arm_validator_where = (
+        resolved_where
+        if arm in ("baseline", "validate", "validate_gate", "validate_serve")
+        else validator_where
+    )
     arm_dir = _prepare_arm_clone(
         repo_root,
         arm,
         clone_root=state_dir / "arm_clones",
         router=router,
         route_tier=route_tier,
-        validator_where=validator_where,
+        harness_mode=harness_mode,
+        validator_where=arm_validator_where,
     )
     out_dir = state_dir / "runs" / trial_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -431,6 +463,8 @@ def run_dry_run_mock(
         agent_dir.mkdir(parents=True, exist_ok=True)
         verifier_dir.mkdir(parents=True, exist_ok=True)
 
+        harness_mode, validator_where = resolve_arm_config(arm)
+
         def responder(_req: dict[str, Any], idx: int) -> MockResponseSpec:
             if idx == 0:
                 return MockResponseSpec(
@@ -442,10 +476,11 @@ def run_dry_run_mock(
         async with MockOpenAIServer(responder) as oai:
             async with start_harness_subprocess(
                 REPO_ROOT,
-                model_name="gemma-4-26b",
+                model_name="gpt-oss-120b",
                 base_url=oai.base_url,
                 extra_env={
-                    "HARNESS_MODE": arm,
+                    "HARNESS_MODE": harness_mode,
+                    "VALIDATOR_WHERE": validator_where,
                     "MAX_TURNS": "8",
                     "HARNESS_ROUTER": "mock",
                     "HARNESS_ROUTE_TIER": "free",
@@ -489,11 +524,20 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Persistent interleaved queue runner.")
     ap.add_argument("--state-dir", default="logs/phase2-gate-exp")
     ap.add_argument("--arms", default="baseline,validate,validate_gate")
+    ap.add_argument(
+        "--include-validate-serve",
+        action="store_true",
+        help="Append optional `validate_serve` (VALIDATOR_WHERE=serve) arm at the end of queue.",
+    )
     ap.add_argument("--trials-per-arm", type=int, default=DEFAULT_TRIALS_PER_ARM)
     ap.add_argument("--task", default=DEFAULT_TASK)
-    ap.add_argument("--model", default="gemma-4-26b")
-    ap.add_argument("--route-tier", choices=("free", "paid", "free-aistudio"), default="free")
-    ap.add_argument("--validator-where", choices=("serve", "container"), default="serve")
+    ap.add_argument("--model", default="gpt-oss-120b")
+    ap.add_argument(
+        "--route-tier",
+        choices=("free", "paid", "free-aistudio", "free-cerebras"),
+        default="free",
+    )
+    ap.add_argument("--validator-where", choices=("serve", "container"), default="container")
     ap.add_argument("--min-free-requests", type=int, default=DEFAULT_MIN_FREE_REQUESTS)
     ap.add_argument("--env-file", default="/tmp/ple-pinned-proxy.env")
     ap.add_argument("--ple-kit-dir", default="/home/vscode/ple-workspace/ple")
@@ -502,7 +546,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     state_dir = pathlib.Path(args.state_dir)
-    arms = tuple(a.strip() for a in args.arms.split(",") if a.strip())
+    arm_list = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if args.include_validate_serve and OPTIONAL_EXTRA_ARM not in arm_list:
+        arm_list.append(OPTIONAL_EXTRA_ARM)
+    arms = tuple(arm_list)
 
     if args.dry_run_mock:
         state = run_dry_run_mock(
@@ -526,8 +573,18 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     env_file = pathlib.Path(args.env_file) if args.env_file else None
-    env_values = {**os.environ, **preflight_script.parse_env_file(env_file)}
-    router = "google-direct" if args.route_tier == "free-aistudio" else "openrouter"
+    env_values = {
+        **preflight_script.parse_env_file(pathlib.Path.home() / ".env"),
+        **preflight_script.parse_env_file(REPO_ROOT / ".env"),
+        **os.environ,
+        **preflight_script.parse_env_file(env_file),
+    }
+    if args.route_tier == "free-aistudio":
+        router = "google-direct"
+    elif args.route_tier == "free-cerebras":
+        router = "cerebras"
+    else:
+        router = "openrouter"
 
     state = run_queue(
         state_dir,

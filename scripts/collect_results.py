@@ -22,6 +22,7 @@ TELEMETRY_PREFIX = "[TELEMETRY_SUMMARY] "
 DEFAULT_FLASH_RATES = (0.30, 0.03, 2.50)  # (input, cache_read, output) per 1M tokens
 DEFAULT_GEMMA_RATES = (0.10, 0.01, 0.40)  # Google/Vertex provisional gemma-4-26b rates
 OPENROUTER_PAID_GEMMA_RATES = (0.0675, 0.0375, 0.225)  # OpenRouter google/gemma-4-26b-a4b-it
+DEFAULT_GPT_OSS_120B_RATES = (0.15, 0.015, 0.60)  # Provisional gpt-oss-120b reference rates
 INFRA_LOG_RE = re.compile(r"INFRA_ERROR status=(\d+)|Error code: (402|429|503)\b")
 
 
@@ -82,6 +83,8 @@ def _rates_for_model(
 ) -> tuple[float, float, float]:
     if route_tier.startswith("free"):
         return (0.0, 0.0, 0.0)
+    if "gpt-oss" in (model or "").lower():
+        return DEFAULT_GPT_OSS_120B_RATES
     if "gemma" in (model or "").lower():
         if router == "openrouter" and route_tier == "paid":
             return OPENROUTER_PAID_GEMMA_RATES
