@@ -12,6 +12,8 @@ from typing import Any
 
 B64 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
 GUID_RE = re.compile(r"^[0-9A-Za-z_$]{22}$")
+MIN_SOLID_VOLUME = 1e-6
+
 ROOT_TYPES = {
     "IFCPROJECT",
     "IFCSITE",
@@ -21,6 +23,7 @@ ROOT_TYPES = {
     "IFCPROPERTYSET",
     "IFCBUILDINGELEMENTPROXY",
     "IFCWALL",
+    "IFCWALLSTANDARDCASE",
     "IFCSLAB",
     "IFCCOLUMN",
     "IFCBEAM",
@@ -28,6 +31,49 @@ ROOT_TYPES = {
     "IFCOPENINGELEMENT",
     "IFCGEOGRAPHICELEMENT",
     "IFCCIVILELEMENT",
+}
+
+GEOMETRIC_ELEMENT_TYPES = {
+    "IFCBUILDINGELEMENTPROXY",
+    "IFCWALL",
+    "IFCWALLSTANDARDCASE",
+    "IFCSLAB",
+    "IFCCOLUMN",
+    "IFCBEAM",
+    "IFCROOF",
+    "IFCDOOR",
+    "IFCWINDOW",
+    "IFCSTAIR",
+    "IFCRAMP",
+    "IFCRAILING",
+    "IFCCOVERING",
+    "IFCMEMBER",
+    "IFCPLATE",
+    "IFCFOOTING",
+    "IFCPILE",
+    "IFCFLOWSEGMENT",
+    "IFCFLOWFITTING",
+    "IFCFLOWTERMINAL",
+    "IFCFLOWCONTROLLER",
+    "IFCFLOWMOVINGDEVICE",
+    "IFCFLOWSTORAGEENTITY",
+    "IFCFLOWTREATMENTDEVICE",
+    "IFCENERGYCONVERSIONDEVICE",
+    "IFCDISTRIBUTIONELEMENT",
+    "IFCDISTRIBUTIONCONTROLELEMENT",
+    "IFCDISTRIBUTIONFLOWELEMENT",
+    "IFCPIPESEGMENT",
+    "IFCPIPEFITTING",
+    "IFCDUCTSEGMENT",
+    "IFCDUCTFITTING",
+    "IFCCABLECARRIERSEGMENT",
+    "IFCCABLECARRIERFITTING",
+    "IFCCABLESEGMENT",
+    "IFCCABLEFITTING",
+    "IFCFURNISHINGELEMENT",
+    "IFCCIVILELEMENT",
+    "IFCGEOGRAPHICELEMENT",
+    "IFCPROXY",
 }
 
 
@@ -99,6 +145,11 @@ def ref(a: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def ref_list(a: str) -> list[int]:
+    """Extracts all `#id` integers from a STEP list/parameter fragment."""
+    return [int(x) for x in re.findall(r"#(\d+)", a)]
+
+
 def collapse(errs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Caps repeated error codes at 3 examples plus a summary count."""
     out: list[tuple[str, str]] = []
@@ -113,10 +164,181 @@ def collapse(errs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return out
 
 
+def _find_populated_spatial(ents: dict[int, tuple[str, str]]) -> set[int]:
+    """Finds spatial entities (buildings/storeys) that contain physical geometric elements."""
+    populated: set[int] = set()
+    for _, (typ, body) in ents.items():
+        if typ == "IFCRELCONTAINEDINSPATIALSTRUCTURE":
+            args = split_args(body)
+            children: list[int] = []
+            container: int | None = None
+            for arg in args[3:]:
+                if arg.startswith("("):
+                    children = ref_list(arg)
+                else:
+                    r = ref(arg)
+                    if r is not None:
+                        container = r
+            if container is not None and any(
+                c in ents and ents[c][0] in GEOMETRIC_ELEMENT_TYPES for c in children
+            ):
+                populated.add(container)
+
+    agg_parents: list[tuple[int, list[int]]] = []
+    for _, (typ, body) in ents.items():
+        if typ == "IFCRELAGGREGATES":
+            args = split_args(body)
+            parent: int | None = None
+            children = []
+            for arg in args[3:]:
+                if arg.startswith("("):
+                    children = ref_list(arg)
+                else:
+                    r = ref(arg)
+                    if r is not None:
+                        parent = r
+            if parent is not None and children:
+                agg_parents.append((parent, children))
+
+    changed = True
+    while changed:
+        changed = False
+        for parent, children in agg_parents:
+            if parent not in populated and any(c in populated for c in children):
+                populated.add(parent)
+                changed = True
+    return populated
+
+
+def _has_axis_placement(ents: dict[int, tuple[str, str]], item_id: int) -> bool:
+    """Checks whether a geometry item carries or references an Axis2Placement."""
+    if item_id not in ents:
+        return False
+    _, body = ents[item_id]
+    for sub in ref_list(body):
+        if sub in ents and ents[sub][0] in ("IFCAXIS2PLACEMENT3D", "IFCAXIS2PLACEMENT2D"):
+            return True
+    return False
+
+
+def _inspect_representation(
+    ents: dict[int, tuple[str, str]], rep_id: int | None
+) -> tuple[bool, bool, bool]:
+    """Returns `(has_valid_body, has_bbox_rep, has_item_placement)` for a representation."""
+    if rep_id is None or rep_id not in ents or ents[rep_id][0] != "IFCPRODUCTDEFINITIONSHAPE":
+        return False, False, False
+    pds_args = split_args(ents[rep_id][1])
+    rep_ids = ref_list(pds_args[2]) if len(pds_args) > 2 else []
+    has_valid_body = False
+    has_bbox_rep = False
+    has_item_placement = False
+    for rid in rep_ids:
+        if rid not in ents or ents[rid][0] != "IFCSHAPEREPRESENTATION":
+            continue
+        rargs = split_args(ents[rid][1])
+        ident = rargs[1].strip("'").strip().lower() if len(rargs) > 1 else ""
+        rtype = rargs[2].strip("'").strip().upper() if len(rargs) > 2 else ""
+        items = [i for i in ref_list(rargs[3]) if i in ents] if len(rargs) > 3 else []
+        if rtype == "BOUNDINGBOX":
+            has_bbox_rep = True
+        if ident == "body" and rtype != "BOUNDINGBOX" and items:
+            has_valid_body = True
+            if any(_has_axis_placement(ents, iid) for iid in items):
+                has_item_placement = True
+    return has_valid_body, has_bbox_rep, has_item_placement
+
+
+def _check_geometry_tier0(
+    ents: dict[int, tuple[str, str]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Checks generic product/building Body representation and placement parity."""
+    errs: list[tuple[str, str]] = []
+    warns: list[tuple[str, str]] = []
+
+    populated_spatial = _find_populated_spatial(ents)
+    buildings = [(n, t, b) for n, (t, b) in ents.items() if t == "IFCBUILDING"]
+    elements = [(n, t, b) for n, (t, b) in ents.items() if t in GEOMETRIC_ELEMENT_TYPES]
+    if not buildings and not elements:
+        errs.append(("geometry:no_buildings", "no IfcBuilding or geometric product entities found"))
+        return errs, warns
+
+    products = [(n, t, b) for n, t, b in buildings if n not in populated_spatial] + elements
+    for n, t, body in products:
+        args = split_args(body)
+        raw_name = args[2].strip("'") if len(args) > 2 and args[2] != "$" else ""
+        label = f"#{n} {t} '{raw_name or n}'"
+
+        place_arg = args[5].strip() if len(args) > 5 else "$"
+        place_id = ref(place_arg)
+        if place_arg != "$":
+            if (
+                place_id is None
+                or place_id not in ents
+                or ents[place_id][0] not in ("IFCLOCALPLACEMENT", "IFCGRIDPLACEMENT")
+            ):
+                errs.append(
+                    (
+                        "placement:invalid",
+                        f"{label} ObjectPlacement {place_arg} must resolve to Local/GridPlacement",
+                    )
+                )
+            elif ents[place_id][0] == "IFCLOCALPLACEMENT":
+                pa = split_args(ents[place_id][1])
+                rel_p = ref(pa[1]) if len(pa) > 1 else None
+                if (
+                    rel_p is None
+                    or rel_p not in ents
+                    or ents[rel_p][0] not in ("IFCAXIS2PLACEMENT3D", "IFCAXIS2PLACEMENT2D")
+                ):
+                    errs.append(
+                        (
+                            "placement:invalid",
+                            f"{label} LocalPlacement #{place_id} missing Axis2Placement",
+                        )
+                    )
+
+        rep_arg = args[6].strip() if len(args) > 6 else "$"
+        has_body, has_bbox, has_item_place = _inspect_representation(ents, ref(rep_arg))
+        if not has_body:
+            if has_bbox:
+                errs.append(
+                    (
+                        "geometry:bbox_representation",
+                        f"{label} uses BoundingBox representation instead of solid Body",
+                    )
+                )
+            else:
+                errs.append(
+                    (
+                        "geometry:no_body",
+                        f"{label} has no non-empty Body representation",
+                    )
+                )
+            if place_arg == "$":
+                errs.append(
+                    (
+                        "placement:missing",
+                        f"{label} has no ObjectPlacement and no placed Body geometry",
+                    )
+                )
+        elif place_arg == "$":
+            code = "placement:implicit_origin" if has_item_place else "placement:missing"
+            detail = (
+                f"{label} uses solid Position placement with ObjectPlacement=$"
+                if has_item_place
+                else f"{label} has Body geometry with ObjectPlacement=$ and no Axis2Placement"
+            )
+            warns.append((code, detail))
+
+    return errs, warns
+
+
 def check_tier0(
     text: str,
+    *,
+    collapse_errs: bool = True,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], dict[int, tuple[str, str]]]:
-    """Runs dependency-free STEP, reference, UnitsInContext, GlobalId, and real checks."""
+    """Runs dependency-free STEP, units, GlobalId, geometry Body, and placement checks."""
     errs: list[tuple[str, str]] = []
     warns: list[tuple[str, str]] = []
     if not text.lstrip().startswith("ISO-10303-21;"):
@@ -178,7 +400,12 @@ def check_tier0(
     for g, c in seen.items():
         if c > 1 and GUID_RE.match(g):
             errs.append(("guid:duplicate", f"GlobalId '{g}' used {c} times"))
-    errs = collapse(errs)
+
+    geom_errs, geom_warns = _check_geometry_tier0(ents)
+    errs.extend(geom_errs)
+    warns.extend(geom_warns)
+    if collapse_errs:
+        errs = collapse(errs)
 
     for n, (t, b) in ents.items():
         if t in (
@@ -196,11 +423,35 @@ def check_tier0(
                     )
                 )
                 break
-    return errs, warns, ents
+    return errs, (collapse(warns) if collapse_errs else warns), ents
+
+
+def _mesh_volume(verts: Any, faces: Any) -> float:
+    """Computes unsigned triangle-mesh volume without requiring numpy."""
+    total = 0.0
+    for idx in range(0, len(faces), 3):
+        i0, i1, i2 = int(faces[idx]) * 3, int(faces[idx + 1]) * 3, int(faces[idx + 2]) * 3
+        ax, ay, az = float(verts[i0]), float(verts[i0 + 1]), float(verts[i0 + 2])
+        bx, by, bz = float(verts[i1]), float(verts[i1 + 1]), float(verts[i1 + 2])
+        cx, cy, cz = float(verts[i2]), float(verts[i2 + 1]), float(verts[i2 + 2])
+        cx_p = by * cz - bz * cy
+        cy_p = bz * cx - bx * cz
+        cz_p = bx * cy - by * cx
+        total += ax * cx_p + ay * cy_p + az * cz_p
+    return abs(total) / 6.0
+
+
+def _building_has_elements(building: Any, element_util: Any) -> bool:
+    """Returns True if an IfcBuilding decomposes into any physical IfcElement."""
+    try:
+        children = element_util.get_decomposition(building)
+        return any(child.is_a("IfcElement") for child in children)
+    except Exception:
+        return False
 
 
 def check_tier1(path: str) -> dict[str, Any] | None:
-    """Runs IfcOpenShell schema open + validate if `ifcopenshell` is importable."""
+    """Runs IfcOpenShell schema validate, unit resolution, and Body tessellation parity."""
     try:
         import ifcopenshell  # type: ignore[import-not-found]
         import ifcopenshell.validate as v  # type: ignore[import-not-found]
@@ -209,14 +460,77 @@ def check_tier1(path: str) -> dict[str, Any] | None:
     try:
         m = ifcopenshell.open(path)
     except Exception as e:
-        return {"opens": False, "detail": str(e)[:200], "issues": None}
+        return {
+            "opens": False,
+            "detail": str(e)[:200],
+            "issues": None,
+            "extraction_errors": [("tier1:open_failed", str(e)[:200])],
+        }
+
     lg = v.json_logger()
     try:
         v.validate(m, lg)
     except Exception as e:
-        return {"opens": True, "detail": "validate crashed: " + str(e)[:150], "issues": None}
+        return {
+            "opens": True,
+            "detail": "validate crashed: " + str(e)[:150],
+            "issues": None,
+            "extraction_errors": [("tier1:validate_crashed", str(e)[:150])],
+        }
     kinds = Counter((s.get("message") or "").split("\n")[0][:60] for s in lg.statements)
-    return {"opens": True, "issues": len(lg.statements), "top": kinds.most_common(5)}
+
+    extraction_errors: list[tuple[str, str]] = []
+    unit_scale_m: float | None = None
+    try:
+        import ifcopenshell.util.unit as unit_util  # type: ignore[import-not-found]
+
+        unit_scale_m = float(unit_util.calculate_unit_scale(m))
+    except Exception as e:
+        extraction_errors.append(
+            ("units:no_length_unit", f"unit resolution failed: {str(e)[:140]}")
+        )
+
+    if not extraction_errors:
+        try:
+            import ifcopenshell.geom as geom  # type: ignore[import-not-found]
+            import ifcopenshell.util.element as el_util  # type: ignore[import-not-found]
+
+            settings = geom.settings()
+            settings.set("use-world-coords", True)
+            buildings = list(m.by_type("IfcBuilding"))
+            elements = [e for e in m.by_type("IfcElement")][:100]
+            targets = [b for b in buildings if not _building_has_elements(b, el_util)] + elements
+            if not buildings and not elements:
+                extraction_errors.append(
+                    ("geometry:no_buildings", "no IfcBuilding or IfcElement entities")
+                )
+            for prod in targets:
+                name = getattr(prod, "Name", None) or getattr(prod, "GlobalId", None) or str(prod)
+                try:
+                    shape = geom.create_shape(settings, prod)
+                    verts = shape.geometry.verts
+                    faces = shape.geometry.faces
+                    if not faces or _mesh_volume(verts, faces) < MIN_SOLID_VOLUME:
+                        extraction_errors.append(
+                            ("geometry:zero_volume", f"{prod.is_a()} '{name}' solid volume ~ 0")
+                        )
+                except Exception as e:
+                    extraction_errors.append(
+                        (
+                            "geometry:no_body",
+                            f"{prod.is_a()} '{name}' no tessellatable Body: {str(e)[:140]}",
+                        )
+                    )
+        except ImportError:
+            pass
+
+    return {
+        "opens": True,
+        "issues": len(lg.statements),
+        "top": kinds.most_common(5),
+        "unit_scale_m": unit_scale_m,
+        "extraction_errors": extraction_errors,
+    }
 
 
 def autofix(text: str) -> tuple[str, list[str]]:
@@ -276,10 +590,25 @@ def autofix(text: str) -> tuple[str, list[str]]:
 def report(path: str, display_path: str | None = None) -> dict[str, Any]:
     """Validates an IFC file and returns the structured JSON-serializable report."""
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    errs, warns, ents = check_tier0(text)
+    errs, warns, ents = check_tier0(text, collapse_errs=False)
     t1 = check_tier1(path)
-    if isinstance(t1, dict) and t1.get("opens") is False:
-        errs.append(("tier1:open_failed", str(t1.get("detail") or "ifcopenshell.open failed")))
+    if isinstance(t1, dict):
+        if t1.get("opens") is False and not any(c == "tier1:open_failed" for c, _ in errs):
+            errs.append(("tier1:open_failed", str(t1.get("detail") or "ifcopenshell.open failed")))
+        t1_extract = t1.pop("extraction_errors", []) or []
+        seen_pairs = set(errs)
+        seen_codes = {c for c, _ in errs}
+        for code, detail in t1_extract:
+            # Avoid duplicating generic Tier 0 no_body when Tier 0 already flagged it
+            if code in ("geometry:no_body", "units:no_length_unit") and code in seen_codes:
+                continue
+            if (code, detail) not in seen_pairs:
+                errs.append((code, detail))
+                seen_pairs.add((code, detail))
+                seen_codes.add(code)
+        errs = collapse(errs)
+    errs = collapse(errs)
+    warns = collapse(warns)
     return {
         "file": display_path or path,
         "ok": not errs,

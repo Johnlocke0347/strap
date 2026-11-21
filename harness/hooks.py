@@ -18,8 +18,8 @@ VALIDATE_IFC_TOOL: dict[str, Any] = {
         "name": "validate_ifc",
         "description": (
             "Validate an IFC deliverable file in the container (STEP syntax, UnitsInContext, "
-            "GlobalIds, dangling references, and IfcOpenShell schema check). "
-            "Returns a JSON report with ok, errors, warnings, and tier1_ifcopenshell."
+            "GlobalIds, dangling references, ObjectPlacement, Body geometry representation, "
+            "and IfcOpenShell extraction/schema checks). Returns JSON with ok, errors, warnings."
         ),
         "parameters": {
             "type": "object",
@@ -50,9 +50,9 @@ class HarnessHooks:
         """Returns optional single-line system prompt addition for non-baseline modes."""
         if self.mode in ("validate", "validate_gate"):
             return (
-                "\n- Use the validate_ifc tool (default path: submission/model.ifc) to validate "
-                "your IFC deliverable for STEP, units, GlobalId, and schema issues before "
-                "finishing."
+                "\n- Use the validate_ifc tool (default path: submission/model.ifc) to verify "
+                "STEP syntax, UnitsInContext, GlobalIds, ObjectPlacement, and tessellatable Body "
+                "geometry before finishing."
             )
         return ""
 

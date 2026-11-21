@@ -13,10 +13,12 @@ TELEMETRY_PREFIX = "[TELEMETRY_SUMMARY] "
 
 @dataclasses.dataclass
 class SessionTelemetry:
-    """Tracks turns, tool calls, tokens, retries, compactions, validator use, and model IDs."""
+    """Tracks turns, tool calls, tokens, retries, compactions, validator use, and routing."""
 
     model: str
     harness_mode: str = "baseline"
+    router: str = "unknown"
+    route_tier: str = "unknown"
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
     response_model: str | None = None
     response_models_seen: list[str] = dataclasses.field(default_factory=list)
@@ -30,6 +32,9 @@ class SessionTelemetry:
     cache_read_tokens: int = 0
     compactions: int = 0
     retries: int = 0
+    infra_error: bool = False
+    infra_error_status: int | None = None
+    infra_error_detail: str | None = None
     mcp_server_count: int = 0
     mcp_tool_count: int = 0
     finish_reason: str = "normal"
@@ -84,6 +89,14 @@ class SessionTelemetry:
         """Records a transient model-call retry."""
         self.retries += 1
 
+    def record_infra_error(self, status_code: int, detail: str = "") -> None:
+        """Marks the session as aborted due to an upstream infrastructure HTTP error."""
+        self.infra_error = True
+        self.infra_error_status = int(status_code)
+        cleaned = detail.strip()
+        self.infra_error_detail = cleaned[:300] if cleaned else None
+        self.finish_reason = "infra_error"
+
     def wall_time_sec(self) -> float:
         """Returns elapsed session wall time in seconds."""
         return round(max(0.0, time.monotonic() - self.started_monotonic), 3)
@@ -92,8 +105,12 @@ class SessionTelemetry:
         """Serializes telemetry fields without any task prompt or file contents."""
         return {
             "model": self.model,
+            "model_requested": self.model,
             "response_model": self.response_model,
+            "model_returned": self.response_model,
             "response_models_seen": list(self.response_models_seen),
+            "router": self.router,
+            "route_tier": self.route_tier,
             "harness_mode": self.harness_mode,
             "wall_time_sec": self.wall_time_sec(),
             "turns": self.turns,
@@ -107,6 +124,9 @@ class SessionTelemetry:
             "total_tokens": self.input_tokens + self.output_tokens,
             "compactions": self.compactions,
             "retries": self.retries,
+            "infra_error": self.infra_error,
+            "infra_error_status": self.infra_error_status,
+            "infra_error_detail": self.infra_error_detail,
             "mcp_server_count": self.mcp_server_count,
             "mcp_tool_count": self.mcp_tool_count,
             "finish_reason": self.finish_reason,

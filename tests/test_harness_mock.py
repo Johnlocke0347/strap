@@ -229,18 +229,18 @@ async def test_bash_read_and_edit_file(tmp_path: pathlib.Path) -> None:
     assert telemetry["tool_calls_by_name"] == {"bash": 1, "edit_file": 1, "read_file": 1}
 
 
-async def test_transient_429_retry_recovery(tmp_path: pathlib.Path) -> None:
-    """Verifies harness retries transient HTTP 429 and records retry count."""
+async def test_transient_502_retry_recovery(tmp_path: pathlib.Path) -> None:
+    """Verifies harness retries transient HTTP 502 and records retry count."""
     workdir = tmp_path / "work"
     workdir.mkdir()
 
     def _respond(_req: dict[str, Any], call_idx: int) -> MockResponseSpec:
         if call_idx == 0:
             return MockResponseSpec(
-                status=429,
-                error_body={"error": {"message": "rate limited", "type": "rate_limit_error"}},
+                status=502,
+                error_body={"error": {"message": "bad gateway", "type": "server_error"}},
             )
-        return MockResponseSpec(text="Recovered after 429.")
+        return MockResponseSpec(text="Recovered after 502.")
 
     async with (
         MockOpenAIServer(_respond) as oai,
@@ -262,6 +262,43 @@ async def test_transient_429_retry_recovery(tmp_path: pathlib.Path) -> None:
     telemetry = parse_telemetry_from_transcript("\n".join(outcome.logs))
     assert telemetry["retries"] == 1
     assert telemetry["turns"] == 1
+
+
+async def test_infra_error_aborts_immediately_on_429_503_402(tmp_path: pathlib.Path) -> None:
+    """Verifies 429/503/402 immediately abort as INFRA_ERROR without sleeping/retrying."""
+    for status in (429, 503, 402):
+        workdir = tmp_path / f"work_{status}"
+        workdir.mkdir()
+
+        def _respond(_req: dict[str, Any], _call_idx: int, code: int = status) -> MockResponseSpec:
+            return MockResponseSpec(
+                status=code,
+                error_body={"error": {"message": f"upstream {code}", "type": "infra_error"}},
+            )
+
+        async with (
+            MockOpenAIServer(_respond) as oai,
+            start_harness_subprocess(
+                REPO_ROOT,
+                model_name="mock-model",
+                base_url=oai.base_url,
+            ) as (ws_url, _port),
+        ):
+            outcome = await MockEvaluator().run_session(
+                ws_url,
+                instruction="Reply once ready.",
+                workdir=workdir,
+            )
+
+        assert outcome.ended_type == "error"
+        assert len(oai.requests) == 1
+        transcript = "\n".join(outcome.logs)
+        assert f"INFRA_ERROR status={status}" in transcript
+        telemetry = parse_telemetry_from_transcript(transcript)
+        assert telemetry["infra_error"] is True
+        assert telemetry["infra_error_status"] == status
+        assert telemetry["finish_reason"] == "infra_error"
+        assert telemetry["retries"] == 0
 
 
 async def test_claude_cache_control_and_argon_effort(tmp_path: pathlib.Path) -> None:

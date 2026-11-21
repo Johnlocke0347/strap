@@ -68,6 +68,38 @@ def get_compact_at() -> int:
   return int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 
 
+INFRA_ERROR_STATUSES: tuple[int, ...] = (402, 429, 503)
+
+
+def get_max_turns() -> int | None:
+  """Returns optional hard turn cap from `MAX_TURNS`, or None if unset."""
+  raw = os.environ.get("MAX_TURNS", "").strip()
+  if not raw:
+    return None
+  try:
+    val = int(raw)
+  except ValueError:
+    return None
+  return val if val > 0 else None
+
+
+def get_router_info() -> tuple[str, str]:
+  """Returns `(router, route_tier)` provenance metadata for telemetry."""
+  router = os.environ.get("HARNESS_ROUTER", "").strip().lower()
+  if not router:
+    base = (
+        os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).lower()
+    if "generativelanguage.googleapis.com" in base or "aiplatform.googleapis.com" in base:
+      router = "google-direct"
+    elif "openrouter.ai" in base:
+      router = "openrouter"
+    else:
+      router = "unknown"
+  tier = os.environ.get("HARNESS_ROUTE_TIER", "").strip().lower() or "unknown"
+  return router, tier
+
+
 def make_client() -> openai.AsyncOpenAI:
   """Creates an AsyncOpenAI client from runtime environment variables."""
   base_url = os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
@@ -791,6 +823,27 @@ class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
 
+class InfraError(RuntimeError):
+  """Raised when the proxy/provider returns 429, 503, or 402 infrastructure failure."""
+
+  def __init__(self, status_code: int, detail: str = "") -> None:
+    super().__init__(f"INFRA_ERROR HTTP {status_code}: {detail}")
+    self.status_code = int(status_code)
+    self.detail = detail.strip()
+
+
+def _infra_status_from_error(said: dict[str, Any]) -> int | None:
+  for key in ("code", "status_code", "status"):
+    val = said.get(key)
+    if isinstance(val, int) and val in INFRA_ERROR_STATUSES:
+      return val
+    if isinstance(val, str) and val.strip().isdigit():
+      parsed = int(val.strip())
+      if parsed in INFRA_ERROR_STATUSES:
+        return parsed
+  return None
+
+
 class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream reports a non-retryable bad request error.
 
@@ -850,8 +903,13 @@ class Agent:
     self.cache_mark = "claude" in self.model.lower()
     self.compact_at_tokens = get_compact_at()
     self.hooks = hooks.load_hooks()
+    self.max_turns = get_max_turns()
+    router, route_tier = get_router_info()
     self.telemetry = telemetry.SessionTelemetry(
-        model=self.model, harness_mode=self.hooks.mode
+        model=self.model,
+        harness_mode=self.hooks.mode,
+        router=router,
+        route_tier=route_tier,
     )
     self.tools = list(TOOLS) + list(self.hooks.extra_tools())
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
@@ -910,6 +968,14 @@ class Agent:
         left = self.session.time_left()
         if left is not None and left < self.finish_margin:
           return await self.finish("Time is almost up.")
+        if self.max_turns is not None and self.telemetry.turns >= self.max_turns:
+          self.telemetry.finish_reason = "max_turns"
+          await self.session.log(
+              f"turn_cap: reached MAX_TURNS={self.max_turns}; stopping"
+          )
+          return self.session.final_message or (
+              f"Stopped cleanly after reaching MAX_TURNS={self.max_turns}."
+          )
         try:
           reply = await self.complete(head=head)
         except OutOfTime:
@@ -987,6 +1053,12 @@ class Agent:
           await self.compact()
     except (asyncio.CancelledError, taskbridge.Cancelled):
       self.telemetry.finish_reason = "cancelled"
+      raise
+    except InfraError as exc:
+      self.telemetry.record_infra_error(exc.status_code, exc.detail)
+      await self.session.log(
+          f"INFRA_ERROR status={exc.status_code}: {exc.detail}"
+      )
       raise
     except Exception:
       self.telemetry.finish_reason = "error"
@@ -1173,9 +1245,11 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
+        if exc.status_code in INFRA_ERROR_STATUSES:
+          raise InfraError(exc.status_code, str(exc)[:300]) from exc
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
-        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+        if not (exc.status_code in (408, 409) or exc.status_code >= 500):
           raise
         failure = exc
       except StreamBadRequest as exc:
@@ -1472,9 +1546,12 @@ class Agent:
           "type": getattr(exc, "type", None),
           "code": getattr(exc, "code", None),
       }
-      if isinstance(exc, openai.APIStatusError) or isinstance(
-          stream_error(said), StreamCut
-      ):
+      if isinstance(exc, openai.APIStatusError):
+        raise
+      infra_code = _infra_status_from_error(said)
+      if infra_code is not None:
+        raise InfraError(infra_code, str(said["message"])[:300]) from exc
+      if isinstance(stream_error(said), StreamCut):
         raise
       raise StreamBadRequest(said["message"]) from exc
     for n, call in reply.calls.items():
@@ -1873,6 +1950,8 @@ class Agent:
           "none",
           self.finish_margin,
       )
+    except InfraError:
+      raise
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"

@@ -30,6 +30,11 @@ from eval.mock_env import run_mock_round
 from eval.pricing import ModelPricing, estimate_cost_usd, load_pricing
 from eval.splits import select_split
 from eval.verifier_parser import parse_ple_run_dir
+from scripts.preflight import (
+    PreflightError,
+    check_openrouter_key_quota,
+    preflight_proxy_completion,
+)
 
 DEFAULT_MAX_COST_USD = 5.0
 EXIT_BUDGET_EXCEEDED = 3
@@ -421,10 +426,44 @@ def _run_ple_mode(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
         )
         return 2
 
+    skip_preflight = bool(getattr(args, "skip_preflight", False))
+    route_tier = str(getattr(args, "route_tier", "free"))
+    min_free_requests = int(getattr(args, "min_free_requests", 60))
+    if not skip_preflight and env_values.get("OPENROUTER_API_KEY"):
+        try:
+            check_openrouter_key_quota(
+                env_values["OPENROUTER_API_KEY"],
+                min_free_requests=min_free_requests,
+                route_tier=route_tier,
+                enforce_free_batch_min=True,
+            )
+        except PreflightError as exc:
+            print(f"PREFLIGHT_ABORT: {exc}", file=sys.stderr)
+            return 2
+
     all_records: list[TrialRecord] = []
     cumulative_cost_usd = 0.0
     budget_exceeded = False
     for run_idx, cmd in enumerate(planned_cmds, 1):
+        if (
+            not skip_preflight
+            and model_api.startswith("google-cloud/")
+            and env_values.get("MODEL_PROXY_URL")
+            and env_values.get("MODEL_PROXY_KEY")
+        ):
+            proxy_model = model_api.split("/", 1)[1]
+            try:
+                preflight_proxy_completion(
+                    env_values["MODEL_PROXY_URL"],
+                    env_values["MODEL_PROXY_KEY"],
+                    proxy_model,
+                )
+            except PreflightError as exc:
+                print(
+                    f"PREFLIGHT_ABORT before run {run_idx}: {exc}",
+                    file=sys.stderr,
+                )
+                return 2
         if cumulative_cost_usd > args.max_cost_usd:
             budget_exceeded = True
             print(
@@ -589,6 +628,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=5.0,
         help="Seconds between live PLE results.json budget watchdog checks (default: 5.0).",
+    )
+    ap.add_argument(
+        "--route-tier",
+        choices=("free", "paid"),
+        default="free",
+        help="OpenRouter routing tier for quota preflight (default: free).",
+    )
+    ap.add_argument(
+        "--min-free-requests",
+        type=int,
+        default=60,
+        help="Minimum remaining OpenRouter free daily requests for a batch (default: 60).",
+    )
+    ap.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Skip live OpenRouter quota / proxy completion preflight.",
     )
     return ap
 
