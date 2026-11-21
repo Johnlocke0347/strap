@@ -410,6 +410,9 @@ def test_pinned_proxy_yamls_free_paid_and_aistudio() -> None:
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
     assert sub["model_api"] == "google-cloud/gpt-oss-120b"
     assert sub["env"]["COMPACT_AT_TOKENS"] == "48000"
+    assert sub["env"]["REASONING_EFFORT"] == "medium"
+    assert sub["env"]["MAX_OUTPUT_TOKENS"] == "12288"
+    assert sub["env"]["MAX_TURNS"] == "40"
     reqs = (REPO_ROOT / "harness" / "requirements.txt").read_text(encoding="utf-8")
     assert "ifcopenshell" in reqs
 
