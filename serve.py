@@ -797,6 +797,59 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+def trace_turn(turn_idx: int, reply: Reply) -> None:
+  """Emits one non-behavioral JSONL trace line to stderr when TRACE_STDERR=1."""
+  try:
+    def _field(obj: Any, key: str, default: Any = None) -> Any:
+      if obj is None:
+        return default
+      if isinstance(obj, dict):
+        return obj.get(key, default)
+      return getattr(obj, key, default)
+
+    u = getattr(reply, "usage", None)
+    usage = None
+    if u is not None:
+      details = _field(u, "prompt_tokens_details") or _field(
+          u, "input_tokens_details"
+      )
+      usage = {
+          "input": _field(u, "prompt_tokens", _field(u, "input_tokens")),
+          "cached": _field(details, "cached_tokens", 0) or 0,
+          "output": _field(u, "completion_tokens", _field(u, "output_tokens")),
+      }
+    calls = []
+    raw_calls = getattr(reply, "calls", None)
+    if isinstance(raw_calls, dict):
+      for call in raw_calls.values():
+        raw = call.get("arguments") if isinstance(call, dict) else ""
+        raw = raw if isinstance(raw, str) else ""
+        try:
+          parsed = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+          parsed = None
+        calls.append({
+            "name": call.get("name", "") if isinstance(call, dict) else "",
+            "arg_keys": sorted(parsed) if isinstance(parsed, dict) else None,
+            "arg_len": len(raw),
+        })
+    record = {
+        "turn": turn_idx,
+        "finish": getattr(reply, "finish", None),
+        "usage": usage,
+        "calls": calls,
+        "reasoning": (getattr(reply, "reasoning", None) or "")[:8000],
+        "text": (getattr(reply, "text", None) or "")[:8000],
+    }
+    print(
+        "TRACE_JSONL " + json.dumps(record, ensure_ascii=False),
+        file=sys.stderr,
+        flush=True,
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
+
+
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
@@ -847,13 +900,14 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    turn_idx, nudges, head = 0, 0, ""
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
       try:
         reply = await self.complete(head=head)
+        turn_idx += 1
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -867,6 +921,8 @@ class Agent:
         # filter stopped it) is not sent back: endpoints refuse an assistant
         # message with null content and no tool calls.
         self.messages.append(reply.message())
+      if os.environ.get("TRACE_STDERR") == "1":
+        trace_turn(turn_idx, reply)
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
