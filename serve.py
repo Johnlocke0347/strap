@@ -29,102 +29,25 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import posixpath
 import re
-import shlex
 import sys
-import tempfile
 import types
 from typing import Any
 
 import openai
+import taskbridge
 
-try:
-  from harness import hooks, ifc_validate, taskbridge, telemetry
-except ImportError:
-  import hooks
-  import ifc_validate
-  import taskbridge
-  import telemetry
-
-
-def get_model() -> str:
-  """Returns the active model name from `MODEL_NAME`."""
-  return os.environ.get("MODEL_NAME", "")
-
-
-def get_effort(model: str | None = None) -> str:
-  """Returns the reasoning effort for `model`."""
-  active = get_model() if model is None else model
-  return os.environ.get("REASONING_EFFORT") or (
-      "max" if any(m in active.lower() for m in MAX_EFFORT_MODELS) else "high"
-  )
-
-
-def get_compact_at() -> int:
-  """Returns the prompt token compaction threshold."""
-  return int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-
-
-INFRA_ERROR_STATUSES: tuple[int, ...] = (402, 429, 503)
-
-
-def get_max_turns() -> int | None:
-  """Returns optional hard turn cap from `MAX_TURNS`, or None if unset."""
-  raw = os.environ.get("MAX_TURNS", "").strip()
-  if not raw:
-    return None
-  try:
-    val = int(raw)
-  except ValueError:
-    return None
-  return val if val > 0 else None
-
-
-def get_router_info() -> tuple[str, str]:
-  """Returns `(router, route_tier)` provenance metadata for telemetry."""
-  router = os.environ.get("HARNESS_ROUTER", "").strip().lower()
-  if not router:
-    base = (
-        os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
-    ).lower()
-    if "generativelanguage.googleapis.com" in base or "aiplatform.googleapis.com" in base:
-      router = "google-direct"
-    elif "cerebras.ai" in base:
-      router = "cerebras"
-    elif "openrouter.ai" in base:
-      router = "openrouter"
-    else:
-      router = "unknown"
-  tier = os.environ.get("HARNESS_ROUTE_TIER", "").strip().lower() or "unknown"
-  return router, tier
-
-
-def make_client() -> openai.AsyncOpenAI:
-  """Creates an AsyncOpenAI client from runtime environment variables."""
-  base_url = os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
-  api_key = (
-      os.environ.get("MODEL_API_KEY")
-      or os.environ.get("OPENAI_API_KEY")
-      or "none"
-  )
-  return openai.AsyncOpenAI(
-      base_url=base_url,
-      api_key=api_key,
-      max_retries=0,
-      timeout=900,
-  )
-
-
-MODEL = get_model()
+MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-EFFORT = get_effort(MODEL)
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -135,7 +58,7 @@ RESPONSES_ONLY = re.compile(
 # Claude reuses a cached prompt prefix only where a request marks one
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
-COMPACT_AT_TOKENS = get_compact_at()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -199,7 +122,12 @@ DELTA_FIELDS = {
     "reasoning",
 }
 
-client = make_client()
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=900,
+)
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
@@ -526,10 +454,7 @@ def drop_thinking(
   return message
 
 
-def marked(
-    messages: list[dict[str, Any]],
-    cache_mark: bool | None = None,
-) -> list[dict[str, Any]]:
+def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
   For Claude, this is a copy whose system prompt and newest message carry
@@ -539,13 +464,11 @@ def marked(
 
   Args:
     messages: The conversation so far.
-    cache_mark: Explicit override for whether to add Claude cache breakpoints.
 
   Returns:
     `messages` itself for other models, or the marked copy for Claude.
   """
-  use_cache = CACHE_MARK if cache_mark is None else cache_mark
-  if not use_cache:
+  if not CACHE_MARK:
     return messages
   out = list(messages)
   for i in {0, len(out) - 1}:
@@ -695,7 +618,6 @@ class Reply:
         None,
         None,
     )
-    self.model: str | None = None
     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
     self._by_index, self._by_id, self._last = {}, {}, None
 
@@ -826,27 +748,6 @@ class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
 
-class InfraError(RuntimeError):
-  """Raised when the proxy/provider returns 429, 503, or 402 infrastructure failure."""
-
-  def __init__(self, status_code: int, detail: str = "") -> None:
-    super().__init__(f"INFRA_ERROR HTTP {status_code}: {detail}")
-    self.status_code = int(status_code)
-    self.detail = detail.strip()
-
-
-def _infra_status_from_error(said: dict[str, Any]) -> int | None:
-  for key in ("code", "status_code", "status"):
-    val = said.get(key)
-    if isinstance(val, int) and val in INFRA_ERROR_STATUSES:
-      return val
-    if isinstance(val, str) and val.strip().isdigit():
-      parsed = int(val.strip())
-      if parsed in INFRA_ERROR_STATUSES:
-        return parsed
-  return None
-
-
 class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream reports a non-retryable bad request error.
 
@@ -901,12 +802,10 @@ class Agent:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
-    self.model = get_model()
-    self.client = make_client()
-    self.cache_mark = "claude" in self.model.lower()
-    self.compact_at_tokens = get_compact_at()
-    self.hooks = hooks.load_hooks()
-    self.max_turns = get_max_turns()
+    self.tools = list(TOOLS)
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -916,28 +815,9 @@ class Agent:
     # max_tokens once an endpoint refuses this one
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
-    self.effort = {"reasoning_effort": get_effort(self.model)}
-    router, route_tier = get_router_info()
-    self.telemetry = telemetry.SessionTelemetry(
-        model=self.model,
-        harness_mode=self.hooks.mode,
-        validator_where=self.hooks.validator_where,
-        router=router,
-        route_tier=route_tier,
-        compact_at_tokens=self.compact_at_tokens,
-        max_output_tokens=self.output_ceiling,
-        max_turns=self.max_turns,
-        reasoning_effort=self.effort.get("reasoning_effort"),
-    )
-    self.tools = list(TOOLS) + list(self.hooks.extra_tools())
-    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
-    self.messages: list[dict[str, Any]] = []
-    self.prompt_tokens = 0
+    self.effort = {"reasoning_effort": EFFORT}
     # whether calls go to the Responses API rather than Chat Completions
-    self.responses = self.model.lower().startswith(RESPONSES_MODELS)
-    self.keep_reasoning = any(
-        m in self.model.lower() for m in ("claude", "gemini", "glm", "deepseek", "kimi")
-    )
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
   async def run(self) -> str:
@@ -955,137 +835,86 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
-    instruction = await self.hooks.on_task_start(
-        self.session, self.session.instruction
-    )
     self.messages = [
         {
             "role": "system",
-            "content": (
-                SYSTEM.format(
-                    workdir=self.session.workdir,
-                    mcp=mcp,
-                    minutes=int(left / 60) if left else "unlimited",
-                )
-                + self.hooks.system_prompt_suffix()
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                minutes=int(left / 60) if left else "unlimited",
             ),
         },
-        {"role": "user", "content": instruction},
+        {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
-    try:
-      while True:
-        left = self.session.time_left()
-        if left is not None and left < self.finish_margin:
-          return await self.finish("Time is almost up.")
-        if self.max_turns is not None and self.telemetry.turns >= self.max_turns:
-          self.telemetry.finish_reason = "max_turns"
-          await self.session.log(
-              f"turn_cap: reached MAX_TURNS={self.max_turns}; stopping"
-          )
-          return self.session.final_message or (
-              f"Stopped cleanly after reaching MAX_TURNS={self.max_turns}."
-          )
-        try:
-          reply = await self.complete(head=head)
-        except OutOfTime:
-          return await self.finish(
-              "Time is almost up, and the model is not answering."
-          )
-        # what it streamed is the answer if the summary call fails too
-        except CutOff:
-          return await self.finish("Time is almost up.")
-        self.telemetry.record_turn()
-        arguments = [parse_arguments(call) for call in reply.calls.values()]
-        if reply.text or reply.calls:
-          # A turn with neither (its output went to hidden reasoning, or a
-          # content filter stopped it) is not sent back: endpoints refuse an
-          # assistant message with null content and no tool calls.
-          msg = reply.message()
-          if not self.keep_reasoning:
-            msg.pop("reasoning_content", None)
-            msg.pop("reasoning", None)
-            msg.pop("provider_specific_fields", None)
-          self.messages.append(msg)
-        text = visible(head + reply.text)
-        if text:
-          self.session.final_message = text
-        if not reply.calls:
-          if visible(reply.text) and reply.finish == "length":
-            # cut off at the output limit: ask for the rest, and reset the
-            # empty-turn count
-            nudges, head = 0, head + reply.text
-            self.messages.append({
-                "role": "user",
-                "content": (
-                    f"Your reply was cut off at the {self.max_output}-token"
-                    " output limit. Continue where it stopped, and put long"
-                    " content in files with write_file rather than in a reply."
-                ),
-            })
-            continue
-          if visible(reply.text) or nudges >= 2:
-            final_text = text or self.session.final_message
-            followup = await self.hooks.on_before_final(
-                self.session,
-                final_text,
-                validate_fn=self._gate_validate_ifc,
-                discover_fn=self._discover_deliverable_ifc_files,
-                telemetry=self.telemetry,
-            )
-            if followup:
-              nudges, head = 0, ""
-              self.messages.append({"role": "user", "content": followup})
-              continue
-            return final_text
-          nudges += 1  # only consecutive empty turns end the run
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      try:
+        reply = await self.complete(head=head)
+      except OutOfTime:
+        return await self.finish(
+            "Time is almost up, and the model is not answering."
+        )
+      # what it streamed is the answer if the summary call fails too
+      except CutOff:
+        return await self.finish("Time is almost up.")
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        # A turn with neither (its output went to hidden reasoning, or a content
+        # filter stopped it) is not sent back: endpoints refuse an assistant
+        # message with null content and no tool calls.
+        self.messages.append(reply.message())
+      text = visible(head + reply.text)
+      if text:
+        self.session.final_message = text
+      if not reply.calls:
+        if visible(reply.text) and reply.finish == "length":
+          # cut off at the output limit: ask for the rest, and reset the
+          # empty-turn count
+          nudges, head = 0, head + reply.text
           self.messages.append({
               "role": "user",
               "content": (
-                  "Continue the task; when it is done, answer with "
-                  "your summary of the deliverables."
+                  f"Your reply was cut off at the {self.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
               ),
           })
           continue
-        nudges, head = 0, ""
-        for call, args in zip(reply.calls.values(), arguments):
-          result = (
-              await self.run_tool(call["name"], args)
-              if isinstance(args, dict)
-              else args
+        if visible(reply.text) or nudges >= 2:
+          return text or self.session.final_message
+        nudges += 1  # only consecutive empty turns end the run
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Continue the task; when it is done, answer with "
+                "your summary of the deliverables."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.max_output}-token output limit; write"
+              " large files in parts."
           )
-          if reply.finish == "length" and isinstance(args, str):
-            result += (
-                f" Your reply hit the {self.max_output}-token output limit;"
-                " write large files in parts."
-            )
-          self.messages.append(
-              {"role": "tool", "tool_call_id": call["id"], "content": result}
-          )
-        left = self.session.time_left()
-        if left is not None:
-          self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-        if self.prompt_tokens > self.compact_at():
-          await self.compact()
-    except (asyncio.CancelledError, taskbridge.Cancelled):
-      self.telemetry.finish_reason = "cancelled"
-      raise
-    except InfraError as exc:
-      self.telemetry.record_infra_error(exc.status_code, exc.detail)
-      await self.session.log(
-          f"INFRA_ERROR status={exc.status_code}: {exc.detail}"
-      )
-      raise
-    except Exception:
-      self.telemetry.finish_reason = "error"
-      raise
-    finally:
-      with contextlib.suppress(BaseException):
-        await self.session.log(self.telemetry.format_log_line())
-      with contextlib.suppress(BaseException):
-        await self.client.close()
-      self.telemetry.maybe_write_jsonl(os.environ.get("TELEMETRY_LOG_PATH"))
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      left = self.session.time_left()
+      if left is not None:
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1096,7 +925,6 @@ class Agent:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
-    self.telemetry.finish_reason = "timeout_wrapup"
     self.messages.append({
         "role": "user",
         "content": (
@@ -1130,7 +958,6 @@ class Agent:
     Returns:
       The system-prompt section describing the available MCP tools.
     """
-    self.telemetry.mcp_server_count = len(self.session.mcp_servers)
     for spec in self.session.mcp_servers:
       server = MCPServer(self.session, spec)
       try:
@@ -1144,7 +971,6 @@ class Agent:
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
-    self.telemetry.mcp_tool_count = len(self.mcp)
     if not self.mcp:
       return ""
     functions = [
@@ -1262,11 +1088,9 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
-        if exc.status_code in INFRA_ERROR_STATUSES:
-          raise InfraError(exc.status_code, str(exc)[:300]) from exc
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
-        if not (exc.status_code in (408, 409) or exc.status_code >= 500):
+        if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure = exc
       except StreamBadRequest as exc:
@@ -1289,7 +1113,6 @@ class Agent:
       await self.session.log(
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
-      self.telemetry.record_retry()
       await asyncio.sleep(wait)
 
   async def remedy(self, error: str) -> bool:
@@ -1325,7 +1148,6 @@ class Agent:
         self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
-        or self.drop_reasoning_content(error)
         or self.shrink_output(error)
     )
 
@@ -1377,20 +1199,6 @@ class Agent:
       return False
     self.effort = {}
     return True
-
-  def drop_reasoning_content(self, error: str) -> bool:
-    """Strips `reasoning_content` from stored assistant messages when rejected."""
-    if not re.search(r"reasoning_content|provider_specific_fields", error) or not UNSUPPORTED.search(error):
-      return False
-    changed = self.keep_reasoning
-    self.keep_reasoning = False
-    for m in self.messages:
-      if m.get("role") == "assistant":
-        for k in ("reasoning_content", "reasoning", "provider_specific_fields"):
-          if k in m:
-            m.pop(k, None)
-            changed = True
-    return changed
 
   def shrink_output(self, error: str) -> bool:
     """Lowers `output_ceiling` when `error` indicates a smaller output limit.
@@ -1477,11 +1285,11 @@ class Agent:
       requires more room for output.
     """
     if not self.context_window:
-      return self.compact_at_tokens
+      return COMPACT_AT_TOKENS
     room = min(self.output_ceiling, self.context_window // 2)
     return max(
         self.context_window // 4,
-        min(self.compact_at_tokens, self.context_window - room - CONTEXT_MARGIN),
+        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
   def estimate_prompt_tokens(self) -> int:
@@ -1534,9 +1342,9 @@ class Agent:
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
-      stream = await self.client.chat.completions.create(
-          model=self.model,
-          messages=marked(messages, cache_mark=self.cache_mark),
+      stream = await client.chat.completions.create(
+          model=MODEL,
+          messages=marked(messages),
           tools=self.tools,
           tool_choice=tool_choice,
           stream=True,
@@ -1545,7 +1353,6 @@ class Agent:
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
-        reply.model = getattr(chunk, "model", None) or reply.model
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
@@ -1578,12 +1385,9 @@ class Agent:
           "type": getattr(exc, "type", None),
           "code": getattr(exc, "code", None),
       }
-      if isinstance(exc, openai.APIStatusError):
-        raise
-      infra_code = _infra_status_from_error(said)
-      if infra_code is not None:
-        raise InfraError(infra_code, str(said["message"])[:300]) from exc
-      if isinstance(stream_error(said), StreamCut):
+      if isinstance(exc, openai.APIStatusError) or isinstance(
+          stream_error(said), StreamCut
+      ):
         raise
       raise StreamBadRequest(said["message"]) from exc
     for n, call in reply.calls.items():
@@ -1613,8 +1417,8 @@ class Agent:
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
     effort = self.effort.get("reasoning_effort")
-    stream = await self.client.responses.create(
-        model=self.model,
+    stream = await client.responses.create(
+        model=MODEL,
         input=response_input(messages),
         tools=[
             {"type": "function", **t["function"], "strict": False}
@@ -1637,7 +1441,6 @@ class Agent:
         )
       elif kind in ("response.completed", "response.incomplete"):
         done = event.response
-        reply.model = getattr(done, "model", None) or reply.model
         items = [i.model_dump(exclude_none=True) for i in done.output or []]
         reply.extra = {"output_items": items}
         reply.text = "".join(
@@ -1669,8 +1472,6 @@ class Agent:
     Args:
       reply: Completed `Reply` from `stream()`.
     """
-    if reply.model and self.telemetry.record_response_model(reply.model):
-      await self.session.log(f"model_returned={reply.model}")
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
@@ -1692,11 +1493,8 @@ class Agent:
         )
         or 0
     )
-    self.telemetry.record_usage(
-        usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
-    )
     await self.session.usage(
-        self.model, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+        MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
     )
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
@@ -1710,43 +1508,31 @@ class Agent:
     Returns:
       The tool output or error string.
     """
-    self.telemetry.record_tool_call(name)
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
-    orig_name, orig_args = name, args
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args
         if name not in self.mcp:
-          out = f"error: no tool named {name!r}; use mcp_find"
-          return await self.hooks.on_tool_result(
-              self.session, orig_name, orig_args, out
-          )
+          return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        out = clip(await server.call(t["name"], args))
-      elif name == "mcp_find":
-        out = self.find_mcp(str(args.get("query", "")))
-      else:
-        handlers: dict[str, Any] = {
-            "bash": self.bash,
-            "read_file": self.read_file,
-            "write_file": self.write_file,
-            "edit_file": self.edit_file,
-        }
-        if (
-            self.hooks.mode in ("validate", "validate_gate")
-            and self.hooks.validator_where == "serve"
-        ):
-          handlers["validate_ifc"] = self.validate_ifc
-        handler = handlers.get(name)
-        out = (
-            clip(await handler(**args))
-            if handler
-            else f"error: there is no tool named {name}"
-        )
+        return clip(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+      }.get(name)
+      return (
+          clip(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
     except taskbridge.TaskError as exc:
-      out = f"error: {exc}"
+      return f"error: {exc}"
     except (
         AttributeError,
         KeyError,
@@ -1754,10 +1540,7 @@ class Agent:
         ValueError,
         RuntimeError,
     ) as exc:
-      out = f"error: {type(exc).__name__}: {exc}"
-    return await self.hooks.on_tool_result(
-        self.session, orig_name, orig_args, out, telemetry=self.telemetry
-    )
+      return f"error: {type(exc).__name__}: {exc}"
 
   def path(self, path: str) -> str:
     """Resolves `path` relative to `self.session.workdir` if not absolute.
@@ -1863,124 +1646,6 @@ class Agent:
     )
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
-  async def _run_ifc_validation(
-      self, path: str, *, count_tool_call: bool
-  ) -> tuple[dict[str, Any], str]:
-    """Reads `path` via taskbridge `read_file` and runs Tier 0+1 IFC validation."""
-    if count_tool_call:
-      self.telemetry.record_validate_ifc()
-    target = path.strip() if isinstance(path, str) else ""
-    if not target:
-      rep: dict[str, Any] = {
-          "file": "",
-          "ok": False,
-          "n_entities": 0,
-          "errors": [
-              {
-                  "code": "path:missing",
-                  "detail": "Explicit non-empty path argument is required.",
-              }
-          ],
-          "warnings": [],
-          "tier1_ifcopenshell": "skipped",
-      }
-      return rep, json.dumps(rep, indent=1)
-    try:
-      data = await self.session.read_file(self.path(target))
-    except taskbridge.TaskError as exc:
-      rep = {
-          "file": target,
-          "ok": False,
-          "n_entities": 0,
-          "errors": [{"code": "file:missing", "detail": str(exc)}],
-          "warnings": [],
-          "tier1_ifcopenshell": "skipped",
-      }
-      return rep, json.dumps(rep, indent=1)
-
-    tmp_path: str | None = None
-    try:
-      with tempfile.NamedTemporaryFile(
-          prefix="strap_ifc_", suffix=".ifc", delete=False
-      ) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
-      rep = await asyncio.to_thread(
-          ifc_validate.report, tmp_path, display_path=target
-      )
-    finally:
-      if tmp_path and os.path.exists(tmp_path):
-        with contextlib.suppress(OSError):
-          os.unlink(tmp_path)
-    return rep, json.dumps(rep, indent=1)
-
-  async def _run_container_ifc_validation(self, path: str) -> dict[str, Any]:
-    """Runs the injected Tier-0 validator inside the task container via exec."""
-    target = path.strip() if isinstance(path, str) else ""
-    if not target:
-      return {
-          "file": "",
-          "ok": False,
-          "errors": [{"code": "path:missing", "detail": "Explicit path required."}],
-      }
-    cmd = (
-        f"python3 {shlex.quote(hooks.CONTAINER_VALIDATOR_PATH)} "
-        f"--tier0-only {shlex.quote(self.path(target))}"
-    )
-    res = await self.session.exec(cmd, timeout_sec=60)
-    raw_out = str(res.get("output") or "").strip()
-    start = raw_out.find("{")
-    if start != -1:
-      try:
-        parsed = json.loads(raw_out[start:])
-        if isinstance(parsed, dict):
-          parsed["file"] = target
-          return parsed
-      except ValueError:
-        pass
-    return {
-        "file": target,
-        "ok": False,
-        "errors": [
-            {
-                "code": "container_validator:error",
-                "detail": raw_out[:300] or f"exit_code={res.get('exit_code')}",
-            }
-        ],
-    }
-
-  async def validate_ifc(self, path: str = "") -> str:
-    """Validates an IFC file at explicit `path` from the task container."""
-    _, text = await self._run_ifc_validation(path, count_tool_call=True)
-    return text
-
-  async def _discover_deliverable_ifc_files(self) -> list[str]:
-    """Lists non-reference `.ifc` files under `workdir` (file-type keyed)."""
-    cmd = (
-        "find . -maxdepth 3 -type f -iname '*.ifc' "
-        "! -path '*/docs/*' ! -path '*/doc/*' ! -path '*/examples/*' "
-        "! -path '*/example/*' ! -path '*/reference/*' ! -path '*/.git/*' "
-        "2>/dev/null | sort"
-    )
-    try:
-      res = await self.session.exec(cmd, timeout_sec=15)
-    except taskbridge.TaskError:
-      return []
-    found: list[str] = []
-    for raw_line in str(res.get("output") or "").splitlines():
-      line = raw_line.strip()
-      if not line or not line.lower().endswith(".ifc"):
-        continue
-      found.append(line[2:] if line.startswith("./") else line)
-    return found
-
-  async def _gate_validate_ifc(self, path: str) -> dict[str, Any]:
-    """Runs IFC validation for `validate_gate` in serve or container mode."""
-    if self.hooks.validator_where == "container":
-      return await self._run_container_ifc_validation(path)
-    rep, _ = await self._run_ifc_validation(path, count_tool_call=False)
-    return rep
-
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.
 
@@ -2029,7 +1694,6 @@ class Agent:
         )
         cuts.append(n)
     if cuts:
-      self.telemetry.record_compaction()
       await self.session.log(f"context: cut {len(cuts)} old tool results")
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
@@ -2051,8 +1715,6 @@ class Agent:
           "none",
           self.finish_margin,
       )
-    except InfraError:
-      raise
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
@@ -2084,8 +1746,6 @@ class Agent:
         }]
         + self.messages[cut:]
     )
-    if not cuts:
-      self.telemetry.record_compaction()
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
@@ -2129,7 +1789,7 @@ async def solve(session: taskbridge.Session) -> str:
     The final summary string returned by the agent.
   """
   print(
-      f"task: workdir {session.workdir}, model {get_model()},"
+      f"task: workdir {session.workdir}, model {MODEL},"
       f" {len(session.mcp_servers)} MCP server(s)",
       file=sys.stderr,
   )
