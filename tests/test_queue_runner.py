@@ -205,3 +205,63 @@ def test_queue_dry_run_mock_executes_real_harnesses(tmp_path: pathlib.Path) -> N
     assert [t["arm"] for t in trials] == expected_arms
     assert [t["validator_where"] for t in trials] == ["serve", "container", "container", "serve"]
     assert all(t["model_returned"] == "gpt-oss-120b" for t in trials)
+
+
+def test_queue_10x3_plus_5_validate_serve_and_daily_token_sleep(tmp_path: pathlib.Path) -> None:
+    """Confirms 10x3 + 5 validate_serve ordering and daily_tokens_remaining < 150000 sleep."""
+    q = queue_runner.build_interleaved_queue(
+        arms=("baseline", "validate", "validate_gate", "validate_serve"),
+        trials_per_arm=10,
+        validate_serve_trials=5,
+    )
+    assert len(q) == 35
+    assert [x["arm"] for x in q[:30]] == ["baseline", "validate", "validate_gate"] * 10
+    assert [x["arm"] for x in q[30:]] == ["validate_serve"] * 5
+    assert all(x["validator_where"] == "container" for x in q[:30] if x["arm"] != "baseline")
+    assert all(x["validator_where"] == "serve" for x in q[30:])
+
+    sleeps: list[float] = []
+    budget_calls = 0
+
+    def fake_budget() -> dict[str, Any]:
+        nonlocal budget_calls
+        budget_calls += 1
+        if budget_calls == 1:
+            return {
+                "daily_tokens_remaining": 120_000,
+                "reset_tokens_day_sec": 3600.0,
+                "headers": {},
+            }
+        return {"daily_tokens_remaining": 800_000, "reset_tokens_day_sec": None, "headers": {}}
+
+    def fake_trial(item: dict[str, Any]) -> pathlib.Path:
+        tdir = tmp_path / "runs" / str(item["trial_id"])
+        (tdir / "verifier").mkdir(parents=True, exist_ok=True)
+        (tdir / "agent").mkdir(parents=True, exist_ok=True)
+        (tdir / "verifier" / "metrics.json").write_text(
+            json.dumps({"combined_score": 0.5, "valid": 1.0, "verdict": "FEASIBLE"}),
+            encoding="utf-8",
+        )
+        return tdir
+
+    st_dir = tmp_path / "daily_gate"
+    queue_runner.run_queue(
+        st_dir,
+        arms=("baseline",),
+        trials_per_arm=1,
+        preflight_fn=lambda _it: None,
+        daily_budget_fn=fake_budget,
+        min_daily_tokens=150_000,
+        trial_fn=fake_trial,
+        sleep_fn=lambda s: sleeps.append(s),
+    )
+    assert sleeps == [3600.0]
+    attempts = [
+        json.loads(ln)
+        for ln in (st_dir / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert attempts[0]["outcome"] == "daily_budget_sleep"
+    assert attempts[0]["daily_tokens_remaining_before"] == 120_000
+    assert attempts[1]["outcome"] == "completed"
+    assert attempts[1]["daily_tokens_remaining_before"] == 800_000
+    assert attempts[1]["daily_tokens_remaining_after"] == 800_000

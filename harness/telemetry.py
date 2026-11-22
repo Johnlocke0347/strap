@@ -20,6 +20,10 @@ class SessionTelemetry:
     validator_where: str = "serve"
     router: str = "unknown"
     route_tier: str = "unknown"
+    compact_at_tokens: int | None = None
+    max_output_tokens: int | None = None
+    max_turns: int | None = None
+    reasoning_effort: str | None = None
     started_monotonic: float = dataclasses.field(default_factory=time.monotonic)
     response_model: str | None = None
     response_models_seen: list[str] = dataclasses.field(default_factory=list)
@@ -114,6 +118,10 @@ class SessionTelemetry:
             "route_tier": self.route_tier,
             "harness_mode": self.harness_mode,
             "validator_where": self.validator_where,
+            "compact_at_tokens": self.compact_at_tokens,
+            "max_output_tokens": self.max_output_tokens,
+            "max_turns": self.max_turns,
+            "reasoning_effort": self.reasoning_effort,
             "wall_time_sec": self.wall_time_sec(),
             "turns": self.turns,
             "tool_calls_total": self.tool_calls_total,

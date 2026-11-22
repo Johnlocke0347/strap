@@ -907,18 +907,6 @@ class Agent:
     self.compact_at_tokens = get_compact_at()
     self.hooks = hooks.load_hooks()
     self.max_turns = get_max_turns()
-    router, route_tier = get_router_info()
-    self.telemetry = telemetry.SessionTelemetry(
-        model=self.model,
-        harness_mode=self.hooks.mode,
-        validator_where=self.hooks.validator_where,
-        router=router,
-        route_tier=route_tier,
-    )
-    self.tools = list(TOOLS) + list(self.hooks.extra_tools())
-    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
-    self.messages: list[dict[str, Any]] = []
-    self.prompt_tokens = 0
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -929,6 +917,22 @@ class Agent:
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": get_effort(self.model)}
+    router, route_tier = get_router_info()
+    self.telemetry = telemetry.SessionTelemetry(
+        model=self.model,
+        harness_mode=self.hooks.mode,
+        validator_where=self.hooks.validator_where,
+        router=router,
+        route_tier=route_tier,
+        compact_at_tokens=self.compact_at_tokens,
+        max_output_tokens=self.output_ceiling,
+        max_turns=self.max_turns,
+        reasoning_effort=self.effort.get("reasoning_effort"),
+    )
+    self.tools = list(TOOLS) + list(self.hooks.extra_tools())
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = self.model.lower().startswith(RESPONSES_MODELS)
     self.keep_reasoning = any(
@@ -1027,6 +1031,7 @@ class Agent:
                 self.session,
                 final_text,
                 validate_fn=self._gate_validate_ifc,
+                discover_fn=self._discover_deliverable_ifc_files,
                 telemetry=self.telemetry,
             )
             if followup:
@@ -1948,6 +1953,26 @@ class Agent:
     """Validates an IFC file at explicit `path` from the task container."""
     _, text = await self._run_ifc_validation(path, count_tool_call=True)
     return text
+
+  async def _discover_deliverable_ifc_files(self) -> list[str]:
+    """Lists non-reference `.ifc` files under `workdir` (file-type keyed)."""
+    cmd = (
+        "find . -maxdepth 3 -type f -iname '*.ifc' "
+        "! -path '*/docs/*' ! -path '*/doc/*' ! -path '*/examples/*' "
+        "! -path '*/example/*' ! -path '*/reference/*' ! -path '*/.git/*' "
+        "2>/dev/null | sort"
+    )
+    try:
+      res = await self.session.exec(cmd, timeout_sec=15)
+    except taskbridge.TaskError:
+      return []
+    found: list[str] = []
+    for raw_line in str(res.get("output") or "").splitlines():
+      line = raw_line.strip()
+      if not line or not line.lower().endswith(".ifc"):
+        continue
+      found.append(line[2:] if line.startswith("./") else line)
+    return found
 
   async def _gate_validate_ifc(self, path: str) -> dict[str, Any]:
     """Runs IFC validation for `validate_gate` in serve or container mode."""

@@ -42,6 +42,7 @@ def resolve_arm_config(arm: str) -> tuple[str, str]:
 DEFAULT_TASK: str = "data-center-site-model"
 DEFAULT_TRIALS_PER_ARM: int = 5
 DEFAULT_MIN_FREE_REQUESTS: int = 40
+DEFAULT_MIN_DAILY_TOKENS: int = 150_000
 INFRA_BACKOFF_SECONDS: float = 15.0 * 60.0
 INFRA_STATUSES: tuple[int, ...] = (402, 429, 503)
 
@@ -67,10 +68,13 @@ def build_interleaved_queue(
     arms: tuple[str, ...] = DEFAULT_ARMS,
     trials_per_arm: int = DEFAULT_TRIALS_PER_ARM,
     task: str = DEFAULT_TASK,
+    *,
+    validate_serve_trials: int | None = None,
 ) -> list[dict[str, Any]]:
     """Builds round-robin interleaved queue, always placing `validate_serve` LAST."""
     primary_arms = [a for a in arms if a != OPTIONAL_EXTRA_ARM]
     tail_arms = [a for a in arms if a == OPTIONAL_EXTRA_ARM]
+    tail_count = trials_per_arm if validate_serve_trials is None else validate_serve_trials
     queue: list[dict[str, Any]] = []
 
     def _make_item(arm: str, run_id: int) -> dict[str, Any]:
@@ -92,7 +96,7 @@ def build_interleaved_queue(
     for run_id in range(1, trials_per_arm + 1):
         for arm in primary_arms:
             queue.append(_make_item(arm, run_id))
-    for run_id in range(1, trials_per_arm + 1):
+    for run_id in range(1, tail_count + 1):
         for arm in tail_arms:
             queue.append(_make_item(arm, run_id))
     return queue
@@ -128,6 +132,7 @@ def load_or_init_state(
     *,
     arms: tuple[str, ...] = DEFAULT_ARMS,
     trials_per_arm: int = DEFAULT_TRIALS_PER_ARM,
+    validate_serve_trials: int | None = None,
     task: str = DEFAULT_TASK,
     route_tier: str = "free",
     router: str = "openrouter",
@@ -155,7 +160,12 @@ def load_or_init_state(
         "route_tier": route_tier,
         "router": router,
         "consecutive_infra_failures": 0,
-        "queue": build_interleaved_queue(arms=arms, trials_per_arm=trials_per_arm, task=task),
+        "queue": build_interleaved_queue(
+            arms=arms,
+            trials_per_arm=trials_per_arm,
+            validate_serve_trials=validate_serve_trials,
+            task=task,
+        ),
     }
     atomic_write_json(state_path, state)
     return state
@@ -202,7 +212,10 @@ def _prepare_arm_clone(
     route_tier: str,
     harness_mode: str,
     validator_where: str,
+    exp_overrides: dict[str, str] | None = None,
 ) -> pathlib.Path:
+    import re as _re
+
     arm_dir = clone_root / arm
     if (arm_dir / ".git").is_dir():
         return arm_dir
@@ -215,14 +228,26 @@ def _prepare_arm_clone(
     txt = sub_path.read_text(encoding="utf-8")
     sub_name = f"ple-agent-harness-{arm.replace('_', '-')}"
     txt = txt.replace("name: ple-agent-harness", f"name: {sub_name}", 1)
-    txt = txt.replace(
-        '  HARNESS_MODE: "baseline"',
-        f'  HARNESS_MODE: "{harness_mode}"\n'
-        f'  VALIDATOR_WHERE: "{validator_where}"\n'
-        f'  HARNESS_ROUTER: "{router}"\n'
+    ov = exp_overrides or {}
+    if ov.get("MODEL_API"):
+        txt = _re.sub(
+            r"^model_api:.*$", f"model_api: {ov['MODEL_API']}", txt, count=1, flags=_re.M
+        )
+    extra_lines: list[str] = [
+        f'  HARNESS_MODE: "{harness_mode}"',
+        f'  VALIDATOR_WHERE: "{validator_where}"',
+        f'  HARNESS_ROUTER: "{router}"',
         f'  HARNESS_ROUTE_TIER: "{route_tier}"',
-        1,
-    )
+    ]
+    for k in ("COMPACT_AT_TOKENS", "MAX_OUTPUT_TOKENS", "MAX_TURNS", "REASONING_EFFORT"):
+        val = ov.get(k)
+        if not val:
+            continue
+        if _re.search(rf"^  {k}:", txt, flags=_re.M):
+            txt = _re.sub(rf"^  {k}:.*$", f'  {k}: "{val}"', txt, count=1, flags=_re.M)
+        else:
+            extra_lines.append(f'  {k}: "{val}"')
+    txt = txt.replace('  HARNESS_MODE: "baseline"', "\n".join(extra_lines), 1)
     sub_path.write_text(txt, encoding="utf-8", newline="\n")
     subprocess.run(["git", "-C", str(arm_dir), "add", "submission.yaml"], check=True)
     subprocess.run(
@@ -243,6 +268,7 @@ def default_live_trial_executor(
     router: str,
     route_tier: str,
     validator_where: str,
+    exp_overrides: dict[str, str] | None = None,
 ) -> pathlib.Path:
     """Runs one single PLE Harbor trial sequentially via `eval/run.py`."""
     arm = str(item["arm"])
@@ -262,6 +288,7 @@ def default_live_trial_executor(
         route_tier=route_tier,
         harness_mode=harness_mode,
         validator_where=arm_validator_where,
+        exp_overrides=exp_overrides,
     )
     out_dir = state_dir / "runs" / trial_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -294,10 +321,13 @@ def run_queue(
     *,
     arms: tuple[str, ...] = DEFAULT_ARMS,
     trials_per_arm: int = DEFAULT_TRIALS_PER_ARM,
+    validate_serve_trials: int | None = None,
     task: str = DEFAULT_TASK,
     route_tier: str = "free",
     router: str = "openrouter",
     preflight_fn: Callable[[dict[str, Any]], None] | None = None,
+    daily_budget_fn: Callable[[], dict[str, Any]] | None = None,
+    min_daily_tokens: int = DEFAULT_MIN_DAILY_TOKENS,
     trial_fn: Callable[[dict[str, Any]], pathlib.Path] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], datetime.datetime] = utc_now,
@@ -312,6 +342,7 @@ def run_queue(
         state_path,
         arms=arms,
         trials_per_arm=trials_per_arm,
+        validate_serve_trials=validate_serve_trials,
         task=task,
         route_tier=route_tier,
         router=router,
@@ -333,13 +364,61 @@ def run_queue(
         infra_reason: str | None = None
         rows: list[dict[str, Any]] = []
         run_dir: pathlib.Path | None = None
+        daily_before: int | None = None
+        daily_after: int | None = None
 
-        try:
-            if preflight_fn is not None:
-                preflight_fn(item)
-        except preflight_script.PreflightError as exc:
-            infra_status = exc.status_code
-            infra_reason = str(exc)
+        if daily_budget_fn is not None:
+            try:
+                budget_before = daily_budget_fn()
+                state["last_daily_budget"] = budget_before
+                raw_rem = budget_before.get("daily_tokens_remaining")
+                daily_before = int(raw_rem) if raw_rem is not None else None
+                if daily_before is not None and daily_before < min_daily_tokens:
+                    item["status"] = "pending"
+                    item["last_status"] = None
+                    item["last_error"] = (
+                        f"daily_tokens_remaining={daily_before} < {min_daily_tokens}"
+                    )
+                    reset_sec = budget_before.get("reset_tokens_day_sec")
+                    wait_sec = (
+                        float(reset_sec)
+                        if isinstance(reset_sec, (int, float)) and reset_sec > 0
+                        else seconds_until_next_utc_midnight(now_fn())
+                    )
+                    append_jsonl(
+                        attempts_path,
+                        [
+                            {
+                                "ts_utc": now_fn().isoformat(),
+                                "trial_id": item["trial_id"],
+                                "arm": item["arm"],
+                                "run_id": item["run_id"],
+                                "attempt": item["attempts"],
+                                "outcome": "daily_budget_sleep",
+                                "daily_tokens_remaining_before": daily_before,
+                                "sleep_sec": round(wait_sec, 1),
+                                "headers": budget_before.get("headers") or {},
+                            }
+                        ],
+                    )
+                    state["updated_at"] = now_fn().isoformat()
+                    atomic_write_json(state_path, state)
+                    sleep_cycles += 1
+                    if max_sleep_cycles is not None and sleep_cycles > max_sleep_cycles:
+                        break
+                    sleep_fn(wait_sec)
+                    continue
+            except preflight_script.PreflightError as exc:
+                infra_status = exc.status_code
+                infra_reason = str(exc)
+
+        if infra_reason is None:
+            try:
+                if preflight_fn is not None:
+                    preflight_fn(item)
+            except preflight_script.PreflightError as exc:
+                infra_status = exc.status_code
+                infra_reason = str(exc)
 
         if infra_reason is None:
             if trial_fn is None:
@@ -405,12 +484,23 @@ def run_queue(
                 atomic_write_json(state_path, state)
             continue
 
+        if daily_budget_fn is not None:
+            try:
+                budget_after = daily_budget_fn()
+                state["last_daily_budget"] = budget_after
+                raw_after = budget_after.get("daily_tokens_remaining")
+                daily_after = int(raw_after) if raw_after is not None else None
+            except preflight_script.PreflightError:
+                daily_after = None
+
         # Completed without infra error.
         state["consecutive_infra_failures"] = 0
         item["status"] = "completed"
         item["last_status"] = 200
         item["last_error"] = None
         item["run_dir"] = str(run_dir)
+        item["daily_tokens_remaining_before"] = daily_before
+        item["daily_tokens_remaining_after"] = daily_after
         append_jsonl(trials_path, rows)
         append_jsonl(
             attempts_path,
@@ -425,6 +515,8 @@ def run_queue(
                     "status_code": 200,
                     "consecutive_infra_failures": 0,
                     "sleep_sec": 0.0,
+                    "daily_tokens_remaining_before": daily_before,
+                    "daily_tokens_remaining_after": daily_after,
                     "run_dir": str(run_dir),
                 }
             ],
@@ -530,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Append optional `validate_serve` (VALIDATOR_WHERE=serve) arm at the end of queue.",
     )
     ap.add_argument("--trials-per-arm", type=int, default=DEFAULT_TRIALS_PER_ARM)
+    ap.add_argument("--validate-serve-trials", type=int, default=None)
     ap.add_argument("--task", default=DEFAULT_TASK)
     ap.add_argument("--model", default="gpt-oss-120b")
     ap.add_argument(
@@ -539,7 +632,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--validator-where", choices=("serve", "container"), default="container")
     ap.add_argument("--min-free-requests", type=int, default=DEFAULT_MIN_FREE_REQUESTS)
+    ap.add_argument("--min-daily-tokens", type=int, default=DEFAULT_MIN_DAILY_TOKENS)
     ap.add_argument("--env-file", default="/tmp/ple-pinned-proxy.env")
+    ap.add_argument("--exp-env-file", default="", help="Optional experiment override env file")
     ap.add_argument("--ple-kit-dir", default="/home/vscode/ple-workspace/ple")
     ap.add_argument("--dry-run-mock", action="store_true", help="Run against local mock server")
     ap.add_argument("--execute", action="store_true", help="Run live Harbor trials")
@@ -586,10 +681,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         router = "openrouter"
 
+    exp_env_path = pathlib.Path(args.exp_env_file) if args.exp_env_file else None
+    exp_overrides = preflight_script.parse_env_file(exp_env_path) if exp_env_path else {}
+    daily_fn: Callable[[], dict[str, Any]] | None = None
+    if args.route_tier == "free-cerebras":
+        def _check_daily() -> dict[str, Any]:
+            return preflight_script.check_cerebras_rate_limits(
+                env_values.get("CEREBRAS_API_KEY", ""),
+                model=args.model,
+                min_daily_tokens=args.min_daily_tokens,
+                enforce_min=False,
+            )
+
+        daily_fn = _check_daily
+
     state = run_queue(
         state_dir,
         arms=arms,
         trials_per_arm=args.trials_per_arm,
+        validate_serve_trials=args.validate_serve_trials,
         task=args.task,
         route_tier=args.route_tier,
         router=router,
@@ -599,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
             env_values,
             min_free_requests=args.min_free_requests,
         ),
+        daily_budget_fn=daily_fn,
+        min_daily_tokens=args.min_daily_tokens,
         trial_fn=lambda it: default_live_trial_executor(
             it,
             state_dir,
@@ -609,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
             router=router,
             route_tier=args.route_tier,
             validator_where=args.validator_where,
+            exp_overrides=exp_overrides,
         ),
     )
     completed = sum(1 for q in state["queue"] if q["status"] == "completed")

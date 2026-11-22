@@ -158,9 +158,9 @@ async def test_validate_ifc_requires_explicit_path_and_no_instruction_sniffing(
 
     ifc_dir = tmp_path / "untouched"
     (ifc_dir / "out").mkdir(parents=True)
-    (ifc_dir / "out" / "bad.ifc").write_text(BAD_IFC, encoding="utf-8")
+    (ifc_dir / "out" / "notes.txt").write_text("non-ifc workspace\n", encoding="utf-8")
 
-    # Even though instruction mentions .ifc, agent never touched an .ifc file -> gate skips!
+    # Even though instruction mentions .ifc, workspace has no .ifc files -> gate skips!
     def stop_without_touch(_req: dict[str, Any], _idx: int) -> MockResponseSpec:
         return MockResponseSpec(text="Did not write any IFC file.", finish_reason="stop")
 
@@ -409,10 +409,16 @@ def test_pinned_proxy_yamls_free_paid_and_aistudio() -> None:
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
     assert sub["model_api"] == "google-cloud/gpt-oss-120b"
-    assert sub["env"]["COMPACT_AT_TOKENS"] == "48000"
-    assert sub["env"]["REASONING_EFFORT"] == "medium"
-    assert sub["env"]["MAX_OUTPUT_TOKENS"] == "12288"
-    assert sub["env"]["MAX_TURNS"] == "40"
+    assert sub["env"]["COMPACT_AT_TOKENS"] == "150000"
+    assert sub["env"]["MAX_OUTPUT_TOKENS"] == "32000"
+    assert "MAX_TURNS" not in sub["env"]
+    assert "REASONING_EFFORT" not in sub["env"]
+
+    exp_env = preflight_script.parse_env_file(REPO_ROOT / "scripts" / "exp_cerebras.conf")
+    assert exp_env["COMPACT_AT_TOKENS"] == "48000"
+    assert exp_env["MAX_OUTPUT_TOKENS"] == "12288"
+    assert exp_env["MAX_TURNS"] == "40"
+    assert exp_env["REASONING_EFFORT"] == "medium"
     reqs = (REPO_ROOT / "harness" / "requirements.txt").read_text(encoding="utf-8")
     assert "ifcopenshell" in reqs
 
@@ -535,3 +541,104 @@ def test_preflight_quota_gate_and_proxy_completion(monkeypatch: pytest.MonkeyPat
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_scale_parity_bad_and_good_ifc(tmp_path: pathlib.Path) -> None:
+    """Confirms Tier-0 scale check passes normal metre IFC and flags bad-scale IFCs."""
+    good_p = tmp_path / "good.ifc"
+    good_p.write_text(VALID_IFC, encoding="utf-8")
+    good_rep = ifc_validate.report(str(good_p), tier0_only=True)
+    assert good_rep["ok"] is True
+
+    bad_huge_ifc = VALID_IFC.replace(
+        "((0.,0.),(10.,0.),(10.,10.),(0.,10.))",
+        "((0.,0.),(10000.,0.),(10000.,10000.),(0.,10000.))",
+    ).replace(",9.);", ",9000.);")
+    assert bad_huge_ifc != VALID_IFC
+    huge_p = tmp_path / "huge.ifc"
+    huge_p.write_text(bad_huge_ifc, encoding="utf-8")
+    huge_rep = ifc_validate.report(str(huge_p), tier0_only=True)
+    assert huge_rep["ok"] is False
+    assert any(e["code"] == "scale:scale_implausible" for e in huge_rep["errors"])
+
+    bad_tiny_ifc = VALID_IFC.replace(
+        "((0.,0.),(10.,0.),(10.,10.),(0.,10.))",
+        "((0.,0.),(0.01,0.),(0.01,0.01),(0.,0.01))",
+    )
+    assert bad_tiny_ifc != VALID_IFC
+    tiny_p = tmp_path / "tiny.ifc"
+    tiny_p.write_text(bad_tiny_ifc, encoding="utf-8")
+    tiny_rep = ifc_validate.report(str(tiny_p), tier0_only=True)
+    assert tiny_rep["ok"] is False
+    assert any(e["code"] == "scale:scale_implausible" for e in tiny_rep["errors"])
+
+    ratio_rep = ifc_validate.report(str(good_p), tier0_only=True, ref_extent=320.0)
+    assert ratio_rep["ok"] is False
+    assert any(e["code"] == "scale:scale_implausible" for e in ratio_rep["errors"])
+
+
+async def test_validate_gate_blocks_readonly_session_with_bad_existing_ifc(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A session that only read_file's a bad existing model.ifc must still be gated."""
+    work_dir = tmp_path / "readonly_gate"
+    (work_dir / "submission").mkdir(parents=True)
+    (work_dir / "submission" / "model.ifc").write_text(BAD_IFC, encoding="utf-8")
+
+    prompts: list[str] = []
+
+    def responder(req: dict[str, Any], idx: int) -> MockResponseSpec:
+        prompts.append(str(req["messages"][-1]["content"]))
+        if idx == 0:
+            return MockResponseSpec(
+                tool_calls=[
+                    {"name": "read_file", "arguments": json.dumps({"path": "submission/model.ifc"})}
+                ],
+                finish_reason="tool_calls",
+            )
+        if idx == 1:
+            return MockResponseSpec(
+                text="Left submission/model.ifc unchanged.", finish_reason="stop"
+            )
+        if idx == 2:
+            return MockResponseSpec(
+                tool_calls=[
+                    {
+                        "name": "write_file",
+                        "arguments": json.dumps(
+                            {"path": "submission/model.ifc", "content": VALID_IFC}
+                        ),
+                    }
+                ],
+                finish_reason="tool_calls",
+            )
+        return MockResponseSpec(text="Repaired submission/model.ifc.", finish_reason="stop")
+
+    async with MockOpenAIServer(responder) as oai:
+        async with start_harness_subprocess(
+            REPO_ROOT,
+            model_name="gpt-oss-120b",
+            base_url=oai.base_url,
+            extra_env={
+                "HARNESS_MODE": "validate_gate",
+                "VALIDATOR_WHERE": "container",
+                "COMPACT_AT_TOKENS": "48000",
+                "MAX_OUTPUT_TOKENS": "12288",
+                "MAX_TURNS": "40",
+                "REASONING_EFFORT": "medium",
+            },
+        ) as (ws_url, _):
+            outcome = await MockEvaluator().run_session(
+                ws_url,
+                instruction="Inspect and finalize deliverables.",
+                workdir=work_dir,
+            )
+
+    assert outcome.ended_type == "done"
+    assert "repair attempt 1/5" in prompts[2]
+    telem = parse_telemetry_from_transcript("\n".join(outcome.logs))
+    assert telem["repair_attempts"] == 1
+    assert telem["compact_at_tokens"] == 48000
+    assert telem["max_output_tokens"] == 12288
+    assert telem["max_turns"] == 40
+    assert telem["reasoning_effort"] == "medium"

@@ -13,6 +13,12 @@ from typing import Any
 B64 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
 GUID_RE = re.compile(r"^[0-9A-Za-z_$]{22}$")
 MIN_SOLID_VOLUME = 1e-6
+SCALE_SANITY = 5.0
+MIN_SCENE_EXTENT_M = 1.0
+MAX_SCENE_EXTENT_M = 5000.0
+MIN_BUILDING_DIM_M = 0.1
+MAX_BUILDING_DIM_M = 2000.0
+MAX_EXTRUSION_DEPTH_M = 500.0
 
 ROOT_TYPES = {
     "IFCPROJECT",
@@ -248,8 +254,260 @@ def _inspect_representation(
     return has_valid_body, has_bbox_rep, has_item_placement
 
 
+
+_TUPLE_RE = re.compile(
+    r"\(([+-]?[0-9.eE+-]+\s*,\s*[+-]?[0-9.eE+-]+(?:\s*,\s*[+-]?[0-9.eE+-]+)?)\)"
+)
+
+
+def _parse_float(tok: str) -> float | None:
+    try:
+        return float(tok.strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_point_coords(
+    ents: dict[int, tuple[str, str]], pt_id: int | None
+) -> tuple[float, float, float] | None:
+    if pt_id is None or pt_id not in ents or ents[pt_id][0] != "IFCCARTESIANPOINT":
+        return None
+    m = re.search(r"\(([^()]*)\)", ents[pt_id][1])
+    if not m:
+        return None
+    raw_vals = (_parse_float(x) for x in m.group(1).split(",") if x.strip())
+    nums = [v for v in raw_vals if v is not None]
+    if len(nums) < 2:
+        return None
+    return (nums[0], nums[1], nums[2] if len(nums) >= 3 else 0.0)
+
+
+def _axis2_translation(
+    ents: dict[int, tuple[str, str]], axis_id: int | None
+) -> tuple[float, float, float]:
+    if axis_id is None or axis_id not in ents:
+        return (0.0, 0.0, 0.0)
+    t, body = ents[axis_id]
+    if t not in ("IFCAXIS2PLACEMENT3D", "IFCAXIS2PLACEMENT2D"):
+        return (0.0, 0.0, 0.0)
+    args = split_args(body)
+    pt = _parse_point_coords(ents, ref(args[0]) if args else None)
+    return pt if pt is not None else (0.0, 0.0, 0.0)
+
+
+def _placement_translation(
+    ents: dict[int, tuple[str, str]],
+    place_id: int | None,
+    *,
+    max_depth: int = 16,
+) -> tuple[float, float, float]:
+    tx = ty = tz = 0.0
+    cur = place_id
+    seen: set[int] = set()
+    for _ in range(max_depth):
+        if cur is None or cur in seen or cur not in ents:
+            break
+        seen.add(cur)
+        t, body = ents[cur]
+        if t != "IFCLOCALPLACEMENT":
+            break
+        args = split_args(body)
+        rel_p = ref(args[1]) if len(args) > 1 else None
+        dx, dy, dz = _axis2_translation(ents, rel_p)
+        tx += dx
+        ty += dy
+        tz += dz
+        cur = ref(args[0]) if args else None
+    return (tx, ty, tz)
+
+
+def _extract_profile_xy(
+    ents: dict[int, tuple[str, str]],
+    prof_id: int | None,
+) -> list[tuple[float, float]]:
+    if prof_id is None or prof_id not in ents:
+        return []
+    t, body = ents[prof_id]
+    args = split_args(body)
+    if t in ("IFCARBITRARYCLOSEDPROFILEDEF", "IFCARBITRARYPROFILEDEFWITHVOIDS"):
+        curve_id = ref(args[2]) if len(args) > 2 else None
+        if curve_id is None or curve_id not in ents:
+            return []
+        ct, cbody = ents[curve_id]
+        cargs = split_args(cbody)
+        if ct == "IFCPOLYLINE":
+            pts: list[tuple[float, float]] = []
+            for pid in ref_list(cargs[0] if cargs else ""):
+                c = _parse_point_coords(ents, pid)
+                if c is not None:
+                    pts.append((c[0], c[1]))
+            return pts
+        if ct == "IFCINDEXEDPOLYCURVE":
+            plist_id = ref(cargs[0]) if cargs else None
+            if plist_id is not None and plist_id in ents:
+                pt_type, pt_body = ents[plist_id]
+                if pt_type in ("IFCCARTESIANPOINTLIST2D", "IFCCARTESIANPOINTLIST3D"):
+                    pts = []
+                    for tup in _TUPLE_RE.findall(pt_body):
+                        vals = [_parse_float(x) for x in tup.split(",")]
+                        if len(vals) >= 2 and vals[0] is not None and vals[1] is not None:
+                            pts.append((vals[0], vals[1]))
+                    return pts
+        return []
+    if t == "IFCRECTANGLEPROFILEDEF":
+        ox, oy, _ = _axis2_translation(ents, ref(args[2]) if len(args) > 2 else None)
+        xdim = _parse_float(args[3]) if len(args) > 3 else None
+        ydim = _parse_float(args[4]) if len(args) > 4 else None
+        if xdim is not None and ydim is not None:
+            hx, hy = abs(xdim) / 2.0, abs(ydim) / 2.0
+            return [(ox - hx, oy - hy), (ox + hx, oy + hy)]
+    if t == "IFCCIRCLEPROFILEDEF":
+        ox, oy, _ = _axis2_translation(ents, ref(args[2]) if len(args) > 2 else None)
+        rad = _parse_float(args[3]) if len(args) > 3 else None
+        if rad is not None:
+            r = abs(rad)
+            return [(ox - r, oy - r), (ox + r, oy + r)]
+    return []
+
+
+def _extract_rep_xy_and_depths(
+    ents: dict[int, tuple[str, str]],
+    rep_id: int | None,
+    origin_xy: tuple[float, float],
+    *,
+    allow_any_id: bool = False,
+) -> tuple[list[tuple[float, float]], list[float]]:
+    xy: list[tuple[float, float]] = []
+    depths: list[float] = []
+    if rep_id is None or rep_id not in ents or ents[rep_id][0] != "IFCPRODUCTDEFINITIONSHAPE":
+        return xy, depths
+    rargs = split_args(ents[rep_id][1])
+    if len(rargs) < 3:
+        return xy, depths
+    ox, oy = origin_xy
+    for sr_id in ref_list(rargs[2]):
+        if sr_id not in ents or ents[sr_id][0] != "IFCSHAPEREPRESENTATION":
+            continue
+        sa = split_args(ents[sr_id][1])
+        rep_ident = sa[1].strip("'") if len(sa) > 1 and sa[1] != "$" else ""
+        if not allow_any_id and rep_ident.lower() != "body":
+            continue
+        for iid in ref_list(sa[3]) if len(sa) > 3 else []:
+            if iid not in ents:
+                continue
+            it, ibody = ents[iid]
+            ia = split_args(ibody)
+            if it == "IFCEXTRUDEDAREASOLID":
+                prof_pts = _extract_profile_xy(ents, ref(ia[0]) if ia else None)
+                px, py, _ = _axis2_translation(ents, ref(ia[1]) if len(ia) > 1 else None)
+                for x, y in prof_pts:
+                    xy.append((ox + px + x, oy + py + y))
+                depth = _parse_float(ia[3]) if len(ia) > 3 else None
+                if depth is not None:
+                    depths.append(depth)
+            elif it in ("IFCFACETEDBREP", "IFCPOLYGONALFACESET"):
+                for pt_id in re.findall(r"#(\d+)", ibody):
+                    c = _parse_point_coords(ents, int(pt_id))
+                    if c is not None:
+                        xy.append((ox + c[0], oy + c[1]))
+                if it == "IFCPOLYGONALFACESET":
+                    coord_id = ref(ia[0]) if ia else None
+                    if coord_id is not None and coord_id in ents:
+                        for tup in _TUPLE_RE.findall(ents[coord_id][1]):
+                            vals = [_parse_float(x) for x in tup.split(",")]
+                            if len(vals) >= 2 and vals[0] is not None and vals[1] is not None:
+                                xy.append((ox + vals[0], oy + vals[1]))
+    return xy, depths
+
+
+def _xy_extent(pts: list[tuple[float, float]]) -> float | None:
+    if len(pts) < 2:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return max(max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _check_scale_tier0(
+    ents: dict[int, tuple[str, str]],
+    products: list[tuple[int, str, str]],
+    *,
+    ref_extent: float | None = None,
+) -> list[tuple[str, str]]:
+    """Checks generic geometric scale plausibility in declared metres (Tier 0)."""
+    errs: list[tuple[str, str]] = []
+    all_xy: list[tuple[float, float]] = []
+    for n, t, body in products:
+        args = split_args(body)
+        raw_name = args[2].strip("'") if len(args) > 2 and args[2] != "$" else ""
+        label = f"#{n} {t} '{raw_name or n}'"
+        tx, ty, _ = _placement_translation(ents, ref(args[5]) if len(args) > 5 else None)
+        pts, depths = _extract_rep_xy_and_depths(
+            ents, ref(args[6]) if len(args) > 6 else None, (tx, ty)
+        )
+        all_xy.extend(pts)
+        b_ext = _xy_extent(pts)
+        if b_ext is not None and (b_ext < MIN_BUILDING_DIM_M or b_ext > MAX_BUILDING_DIM_M):
+            errs.append(
+                (
+                    "scale:scale_implausible",
+                    f"{label} XY extent {b_ext:.3g} m outside "
+                    f"[{MIN_BUILDING_DIM_M}, {MAX_BUILDING_DIM_M}] m",
+                )
+            )
+        for d in depths:
+            if d <= 0.0 or d > MAX_EXTRUSION_DEPTH_M:
+                errs.append(
+                    (
+                        "scale:scale_implausible",
+                        f"{label} extrusion depth {d:.3g} m outside "
+                        f"(0, {MAX_EXTRUSION_DEPTH_M}] m",
+                    )
+                )
+
+    scene_ext = _xy_extent(all_xy)
+    if scene_ext is not None:
+        if scene_ext < MIN_SCENE_EXTENT_M or scene_ext > MAX_SCENE_EXTENT_M:
+            errs.append(
+                (
+                    "scale:scale_implausible",
+                    f"scene XY extent {scene_ext:.3g} m outside "
+                    f"[{MIN_SCENE_EXTENT_M}, {MAX_SCENE_EXTENT_M}] m",
+                )
+            )
+        site_ext = ref_extent
+        if site_ext is None:
+            site_pts: list[tuple[float, float]] = []
+            for _, (st, sbody) in ents.items():
+                if st == "IFCSITE":
+                    sa = split_args(sbody)
+                    stx, sty, _ = _placement_translation(
+                        ents, ref(sa[5]) if len(sa) > 5 else None
+                    )
+                    spts, _ = _extract_rep_xy_and_depths(
+                        ents,
+                        ref(sa[6]) if len(sa) > 6 else None,
+                        (stx, sty),
+                        allow_any_id=True,
+                    )
+                    site_pts.extend(spts)
+            site_ext = _xy_extent(site_pts)
+        if site_ext is not None and site_ext > 0:
+            if not (site_ext / SCALE_SANITY <= scene_ext <= site_ext * SCALE_SANITY):
+                errs.append(
+                    (
+                        "scale:scale_implausible",
+                        f"scene extent {scene_ext:.3g} m vs reference site extent {site_ext:.3g} m "
+                        f"(ratio outside [1/{SCALE_SANITY}, {SCALE_SANITY}])",
+                    )
+                )
+    return errs
+
+
 def _check_geometry_tier0(
     ents: dict[int, tuple[str, str]],
+    *,
+    ref_extent: float | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Checks generic product/building Body representation and placement parity."""
     errs: list[tuple[str, str]] = []
@@ -330,6 +588,7 @@ def _check_geometry_tier0(
             )
             warns.append((code, detail))
 
+    errs.extend(_check_scale_tier0(ents, products, ref_extent=ref_extent))
     return errs, warns
 
 
@@ -337,6 +596,7 @@ def check_tier0(
     text: str,
     *,
     collapse_errs: bool = True,
+    ref_extent: float | None = None,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], dict[int, tuple[str, str]]]:
     """Runs dependency-free STEP, units, GlobalId, geometry Body, and placement checks."""
     errs: list[tuple[str, str]] = []
@@ -401,7 +661,7 @@ def check_tier0(
         if c > 1 and GUID_RE.match(g):
             errs.append(("guid:duplicate", f"GlobalId '{g}' used {c} times"))
 
-    geom_errs, geom_warns = _check_geometry_tier0(ents)
+    geom_errs, geom_warns = _check_geometry_tier0(ents, ref_extent=ref_extent)
     errs.extend(geom_errs)
     warns.extend(geom_warns)
     if collapse_errs:
@@ -592,10 +852,11 @@ def report(
     display_path: str | None = None,
     *,
     tier0_only: bool = False,
+    ref_extent: float | None = None,
 ) -> dict[str, Any]:
     """Validates an IFC file and returns the structured JSON-serializable report."""
     text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    errs, warns, ents = check_tier0(text, collapse_errs=False)
+    errs, warns, ents = check_tier0(text, collapse_errs=False, ref_extent=ref_extent)
     t1 = None if tier0_only else check_tier1(path)
     if isinstance(t1, dict):
         if t1.get("opens") is False and not any(c == "tier1:open_failed" for c, _ in errs):
@@ -627,6 +888,13 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     tier0_only = "--tier0-only" in args
     args = [a for a in args if a != "--tier0-only"]
+    ref_extent: float | None = None
+    if "--ref-extent" in args:
+        idx = args.index("--ref-extent")
+        if idx + 1 >= len(args):
+            sys.exit("Missing metres value after --ref-extent")
+        ref_extent = float(args[idx + 1])
+        del args[idx : idx + 2]
     autofix_out: str | None = None
     if "--autofix" in args:
         idx = args.index("--autofix")
@@ -636,7 +904,8 @@ def main(argv: list[str] | None = None) -> int:
         del args[idx : idx + 2]
     if len(args) != 1:
         sys.exit(
-            "Usage: python -m harness.ifc_validate <file.ifc> [--tier0-only] [--autofix out.ifc]"
+            "Usage: python -m harness.ifc_validate <file.ifc> [--tier0-only] "
+            "[--ref-extent M] [--autofix out.ifc]"
         )
     target = args[0]
     if autofix_out is not None:
@@ -646,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
         pathlib.Path(autofix_out).write_text(fixed_text, encoding="utf-8")
         print("autofix:", fix_log)
         target = autofix_out
-    rep = report(target, tier0_only=tier0_only)
+    rep = report(target, tier0_only=tier0_only, ref_extent=ref_extent)
     print(json.dumps(rep, indent=1))
     return 0 if rep["ok"] else 1
 

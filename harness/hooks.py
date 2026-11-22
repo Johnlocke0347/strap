@@ -6,6 +6,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import posixpath
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -21,6 +22,9 @@ _BASH_MUTATION_RE = re.compile(
     + r")",
     re.IGNORECASE,
 )
+_REFERENCE_DIR_NAMES: frozenset[str] = frozenset(
+    {"docs", "doc", "examples", "example", "reference", "references"}
+)
 
 VALIDATE_IFC_TOOL: dict[str, Any] = {
     "type": "function",
@@ -29,7 +33,8 @@ VALIDATE_IFC_TOOL: dict[str, Any] = {
         "description": (
             "Validate an IFC deliverable file at an explicit container path (STEP syntax, "
             "UnitsInContext, GlobalIds, dangling references, ObjectPlacement, Body geometry "
-            "representation, and IfcOpenShell extraction/schema checks). Returns JSON."
+            "representation, scale plausibility, and IfcOpenShell extraction/schema checks). "
+            "Returns JSON."
         ),
         "parameters": {
             "type": "object",
@@ -45,12 +50,25 @@ VALIDATE_IFC_TOOL: dict[str, Any] = {
 }
 
 
-def _extract_touched_ifc_from_bash(command: str) -> str | None:
-    """Returns a `.ifc` path if `bash` appears to create/edit/validate one."""
-    tokens: list[str] = _IFC_TOKEN_RE.findall(command)
-    if not tokens or not _BASH_MUTATION_RE.search(command):
-        return None
-    return str(tokens[-1]).strip()
+def _norm_ifc_path(path: str) -> str:
+    """Normalizes a POSIX IFC path while keeping relative vs absolute form."""
+    cleaned = path.strip()
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    return norm[2:] if norm.startswith("./") else norm
+
+
+def _is_reference_ifc_path(path: str) -> bool:
+    """Returns True for documentation/example `.ifc` paths rather than deliverables."""
+    parts = [p.lower() for p in _norm_ifc_path(path).split("/") if p]
+    return any(part in _REFERENCE_DIR_NAMES for part in parts[:-1])
+
+
+def _extract_ifc_tokens_from_bash(command: str) -> tuple[list[str], bool]:
+    """Returns `(ifc_tokens, is_mutation)` extracted from a bash command string."""
+    tokens: list[str] = [str(tok).strip() for tok in _IFC_TOKEN_RE.findall(command)]
+    return tokens, bool(_BASH_MUTATION_RE.search(command))
 
 
 @dataclasses.dataclass
@@ -62,6 +80,20 @@ class HarnessHooks:
     max_repair_attempts: int = MAX_REPAIR_ATTEMPTS
     repair_attempts: int = 0
     last_ifc_path: str | None = None
+    touched_ifc_paths: list[str] = dataclasses.field(default_factory=list)
+    written_ifc_paths: list[str] = dataclasses.field(default_factory=list)
+
+    def _record_ifc(self, path: str, *, written: bool) -> None:
+        norm = _norm_ifc_path(path)
+        if not norm or not norm.lower().endswith(".ifc"):
+            return
+        if not written and _is_reference_ifc_path(norm):
+            return
+        if norm not in self.touched_ifc_paths:
+            self.touched_ifc_paths.append(norm)
+        if written and norm not in self.written_ifc_paths:
+            self.written_ifc_paths.append(norm)
+        self.last_ifc_path = norm
 
     def system_prompt_suffix(self) -> str:
         """Returns optional single-line system prompt addition for non-baseline modes."""
@@ -74,8 +106,8 @@ class HarnessHooks:
             )
         return (
             "\n- Call validate_ifc(path=...) with the explicit path to any .ifc file you create "
-            "or edit to check STEP syntax, units, GlobalIds, placement, and Body geometry before "
-            "finishing."
+            "or edit to check STEP syntax, units, GlobalIds, placement, Body geometry, and scale "
+            "before finishing."
         )
 
     async def on_task_start(self, session: Any, instruction: str) -> str:
@@ -94,24 +126,25 @@ class HarnessHooks:
         *,
         telemetry: Any | None = None,
     ) -> str:
-        """Tracks touched `.ifc` paths (file-type keyed) and container validator calls."""
+        """Tracks read/written `.ifc` paths (file-type keyed) and container validator calls."""
         _ = session
         if self.mode == "baseline":
             return result
-
         if tool_name in ("validate_ifc", "write_file", "edit_file"):
             raw_path = args.get("path")
             if isinstance(raw_path, str):
-                cleaned = raw_path.strip()
-                if cleaned.lower().endswith(".ifc"):
-                    self.last_ifc_path = cleaned
+                self._record_ifc(raw_path, written=True)
+        elif tool_name == "read_file":
+            raw_path = args.get("path")
+            if isinstance(raw_path, str):
+                self._record_ifc(raw_path, written=False)
         elif tool_name == "bash":
             cmd = str(args.get("command") or "")
             if CONTAINER_VALIDATOR_PATH in cmd and telemetry is not None:
                 telemetry.record_validate_ifc()
-            touched = _extract_touched_ifc_from_bash(cmd)
-            if touched:
-                self.last_ifc_path = touched
+            tokens, is_mutation = _extract_ifc_tokens_from_bash(cmd)
+            for tok in tokens:
+                self._record_ifc(tok, written=is_mutation)
         return result
 
     async def on_before_final(
@@ -120,16 +153,47 @@ class HarnessHooks:
         candidate_summary: str,
         *,
         validate_fn: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        discover_fn: Callable[[], Awaitable[list[str]]] | None = None,
         telemetry: Any | None = None,
     ) -> str | None:
-        """Intercepts finish in `validate_gate` iff an `.ifc` file was touched this session."""
+        """Intercepts finish in `validate_gate` for all touched or discovered `.ifc` files."""
         _ = candidate_summary
-        if self.mode != "validate_gate" or validate_fn is None or self.last_ifc_path is None:
+        if self.mode != "validate_gate" or validate_fn is None:
             return None
 
-        target_path = self.last_ifc_path
-        rep = await validate_fn(target_path)
-        if rep.get("ok"):
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add_candidate(raw: str, *, allow_ref: bool = False) -> None:
+            norm = _norm_ifc_path(raw)
+            if not norm or not norm.lower().endswith(".ifc"):
+                return
+            if not allow_ref and _is_reference_ifc_path(norm):
+                return
+            if norm not in seen:
+                seen.add(norm)
+                candidates.append(norm)
+
+        for p in self.written_ifc_paths:
+            _add_candidate(p, allow_ref=True)
+        for p in self.touched_ifc_paths:
+            _add_candidate(p, allow_ref=False)
+        if self.last_ifc_path:
+            _add_candidate(self.last_ifc_path, allow_ref=False)
+        if discover_fn is not None:
+            for discovered in await discover_fn():
+                _add_candidate(discovered, allow_ref=False)
+
+        if not candidates:
+            return None
+
+        failures: list[tuple[str, dict[str, Any]]] = []
+        for target_path in candidates:
+            rep = await validate_fn(target_path)
+            if not rep.get("ok"):
+                failures.append((target_path, rep))
+
+        if not failures:
             return None
 
         if self.repair_attempts >= self.max_repair_attempts:
@@ -141,20 +205,23 @@ class HarnessHooks:
         self.repair_attempts += 1
         if telemetry is not None:
             telemetry.record_repair_attempt()
+        failed_paths = ", ".join(p for p, _ in failures)
         await session.log(
             f"validate_gate: blocking finish (attempt {self.repair_attempts}/"
-            f"{self.max_repair_attempts}) on {target_path}"
+            f"{self.max_repair_attempts}) on {failed_paths}"
         )
-        report_json = json.dumps(rep, indent=1)
+        payload: Any = failures[0][1] if len(failures) == 1 else [r for _, r in failures]
+        report_json = json.dumps(payload, indent=1)
         if len(report_json) > 12_000:
             report_json = report_json[:12_000] + "\n... [truncated]"
+        first_path = failures[0][0]
         recheck_hint = (
-            f"run `python3 {CONTAINER_VALIDATOR_PATH} --tier0-only {target_path}` via bash"
+            f"run `python3 {CONTAINER_VALIDATOR_PATH} --tier0-only {first_path}` via bash"
             if self.validator_where == "container"
-            else f"call `validate_ifc(path={target_path!r})`"
+            else f"call `validate_ifc(path={first_path!r})`"
         )
         return (
-            f"Before finishing, `{target_path}` failed IFC validation "
+            f"Before finishing, `{failed_paths}` failed IFC validation "
             f"(repair attempt {self.repair_attempts}/{self.max_repair_attempts}). "
             f"Fix every error below and {recheck_hint} again before your final answer:\n"
             f"```json\n{report_json}\n```"
@@ -179,7 +246,6 @@ def load_hooks(
         raise ValueError(
             f"Unsupported HARNESS_MODE {resolved_mode!r}; expected one of {SUPPORTED_MODES}"
         )
-
     resolved_where = (
         validator_where
         if validator_where is not None

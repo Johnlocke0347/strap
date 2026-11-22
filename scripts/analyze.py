@@ -76,9 +76,11 @@ def analyze_files(paths: list[str]) -> str:
         lo, hi = wilson(k, n_valid)
         sc = [float(r.get("score") or 0.0) for r in rs]
         errs = Counter(e for r in rs for e in (r.get("gate_errors") or []))
+        verdicts = Counter(str(r.get("verdict") or "UNKNOWN") for r in rs)
         lines.append(
             f"{arm:<14}{n_valid:>3} {n_infra:>5} {f'{k}/{n_valid}':>10} "
-            f"[{lo:.2f},{hi:.2f}] {sum(sc) / n_valid:>11.3f}  {dict(errs.most_common(3))}"
+            f"[{lo:.2f},{hi:.2f}] {sum(sc) / n_valid:>11.3f}  "
+            f"verdicts={dict(verdicts)}  top_errors={dict(errs.most_common(3))}"
         )
 
     total_infra = sum(len(v) for v in infra_arms.values())

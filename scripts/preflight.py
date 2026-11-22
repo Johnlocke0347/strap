@@ -123,6 +123,112 @@ def check_openrouter_key_quota(
     return summary
 
 
+
+def check_cerebras_rate_limits(
+    api_key: str,
+    *,
+    model: str = "gpt-oss-120b",
+    min_daily_tokens: int = 150_000,
+    enforce_min: bool = False,
+    api_base: str = "https://api.cerebras.ai/v1",
+    timeout_sec: int = 30,
+) -> dict[str, Any]:
+    """Probes Cerebras directly (`max_tokens=1`) and parses all `x-ratelimit-*` headers."""
+    cleaned = api_key.strip()
+    if not cleaned:
+        raise PreflightError("CEREBRAS_API_KEY is missing for Cerebras rate-limit probe.")
+    url = api_base.rstrip("/") + "/chat/completions"
+    payload = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {cleaned}",
+            "Content-Type": "application/json",
+            "User-Agent": "strap-preflight/1.0",
+        },
+        method="POST",
+    )
+    status = 0
+    raw_headers: dict[str, str] = {}
+    body_text = ""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            status = int(resp.status)
+            raw_headers = {k.lower(): v for k, v in resp.headers.items()}
+            body_text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        raw_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        body_text = exc.read().decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001
+        raise PreflightError(f"Cerebras rate-limit probe failed: {exc}") from exc
+
+    rl_headers = {
+        k: v
+        for k, v in sorted(raw_headers.items())
+        if k.startswith("x-ratelimit-") or k == "retry-after"
+    }
+
+    def _int_hdr(name: str) -> int | None:
+        raw = rl_headers.get(name)
+        if raw is None:
+            return None
+        try:
+            return int(float(raw.strip()))
+        except ValueError:
+            return None
+
+    def _float_hdr(name: str) -> float | None:
+        raw = rl_headers.get(name)
+        if raw is None:
+            return None
+        try:
+            return float(raw.strip())
+        except ValueError:
+            return None
+
+    rem_day = _int_hdr("x-ratelimit-remaining-tokens-day")
+    lim_day = _int_hdr("x-ratelimit-limit-tokens-day")
+    rem_req_day = _int_hdr("x-ratelimit-remaining-requests-day")
+    rem_min = _int_hdr("x-ratelimit-remaining-tokens-minute")
+    reset_day = _float_hdr("x-ratelimit-reset-tokens-day")
+    print(
+        f"CEREBRAS_RATELIMIT http={status} remaining_tokens_day={rem_day} "
+        f"limit_tokens_day={lim_day} remaining_requests_day={rem_req_day} "
+        f"remaining_tokens_minute={rem_min}"
+    )
+    info: dict[str, Any] = {
+        "http_status": status,
+        "daily_tokens_remaining": rem_day,
+        "daily_tokens_limit": lim_day,
+        "daily_requests_remaining": rem_req_day,
+        "minute_tokens_remaining": rem_min,
+        "reset_tokens_day_sec": reset_day,
+        "headers": rl_headers,
+    }
+    if status in (402, 429, 503):
+        raise PreflightError(
+            f"Cerebras probe HTTP {status}: {body_text[:200]}", status_code=status
+        )
+    if status >= 400:
+        raise PreflightError(
+            f"Cerebras probe HTTP {status}: {body_text[:200]}", status_code=status
+        )
+    if enforce_min and rem_day is not None and rem_day < min_daily_tokens:
+        raise PreflightError(
+            f"Cerebras daily tokens remaining ({rem_day}) < required {min_daily_tokens}.",
+            status_code=None,
+        )
+    return info
+
+
 def preflight_proxy_completion(
     base_url: str,
     api_key: str,
@@ -170,6 +276,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check-quota", action="store_true", help="Query OpenRouter /api/v1/key")
     ap.add_argument("--check-proxy", action="store_true", help="Send one tiny proxy completion")
     ap.add_argument("--all", action="store_true", help="Run both quota and proxy checks")
+    ap.add_argument(
+        "--check-cerebras-limits",
+        action="store_true",
+        help="Print Cerebras x-ratelimit-* headers",
+    )
     ap.add_argument("--model", default="gpt-oss-120b", help="Model name sent to proxy")
     ap.add_argument(
         "--route-tier",
@@ -185,7 +296,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     env_path = pathlib.Path(args.env_file) if args.env_file else None
-    env_values = {**os.environ, **parse_env_file(env_path)}
+    env_values = {
+        **parse_env_file(pathlib.Path.home() / ".env"),
+        **os.environ,
+        **parse_env_file(env_path),
+    }
     run_quota = args.check_quota or args.all
     run_proxy = args.check_proxy or args.all
     if not run_quota and not run_proxy:
@@ -200,6 +315,12 @@ def main(argv: list[str] | None = None) -> int:
                 route_tier=args.route_tier,
                 enforce_free_batch_min=not args.smoke,
             )
+        if args.check_cerebras_limits:
+            info = check_cerebras_rate_limits(
+                env_values.get("CEREBRAS_API_KEY", ""), model=args.model
+            )
+            for k, v in info["headers"].items():
+                print(f"  {k}: {v}")
         if run_proxy:
             base_url = (
                 env_values.get("MODEL_PROXY_URL", "")
