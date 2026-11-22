@@ -280,6 +280,7 @@ def default_live_trial_executor(
         if arm in ("baseline", "validate", "validate_gate", "validate_serve")
         else validator_where
     )
+    state_dir = state_dir.resolve()
     arm_dir = _prepare_arm_clone(
         repo_root,
         arm,
@@ -640,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--execute", action="store_true", help="Run live Harbor trials")
     args = ap.parse_args(argv)
 
-    state_dir = pathlib.Path(args.state_dir)
+    state_dir = pathlib.Path(args.state_dir).resolve()
     arm_list = [a.strip() for a in args.arms.split(",") if a.strip()]
     if args.include_validate_serve and OPTIONAL_EXTRA_ARM not in arm_list:
         arm_list.append(OPTIONAL_EXTRA_ARM)
