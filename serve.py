@@ -797,6 +797,63 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+MAX_LENGTH_CUTS = 4
+
+
+def length_recovery_enabled() -> bool:
+  """Returns whether empty-reply finish='length' recovery is enabled."""
+  return os.environ.get("LENGTH_RECOVERY", "1").strip() != "0"
+
+
+def sanitize_reasoning_tail(
+    reasoning: str | None, limit: int = 600
+) -> str:
+  """Returns a sanitized tail of truncated reasoning safe for a user nudge."""
+  if not isinstance(reasoning, str) or not reasoning.strip():
+    return ""
+  tail = reasoning[-1200:]
+  tail = re.sub(r"<\|[^|>]{1,80}\|>", " ", tail)
+  tail = re.sub(r"</?[a-zA-Z_][^>\n]{0,118}>", " ", tail)
+  tail = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", tail)
+  tail = tail.replace("```", "'''")
+  tail = re.sub(r"[ \t]+", " ", tail)
+  tail = re.sub(r"\n{3,}", "\n\n", tail).strip()
+  if len(tail) <= limit:
+    return tail
+  cut = tail[-limit:]
+  ws = cut.find(" ")
+  if 0 < ws < 80:
+    cut = cut[ws + 1 :]
+  return cut.strip()
+
+
+def build_length_recovery(
+    max_output: int, attempt: int, max_attempts: int, reasoning: str | None
+) -> str:
+  """Builds a domain-agnostic user recovery nudge after a CoT length cutoff."""
+  tail = sanitize_reasoning_tail(reasoning)
+  urgent = (
+      " Keep reasoning to a few sentences and invoke a tool immediately."
+      if attempt >= 2
+      else ""
+  )
+  msg = (
+      f"Your previous turn hit the {max_output}-token output limit inside "
+      "internal reasoning before emitting any tool call or visible output, "
+      f"so nothing was executed or saved (recovery {attempt}/{max_attempts}). "
+      "Do not solve the whole problem in thought. Break the problem into "
+      "smaller steps and immediately emit a bash or write_file call "
+      "(for example, write and run a small script to inspect, compute, or "
+      f"save intermediate progress).{urgent}"
+  )
+  if tail:
+    msg += (
+        "\n\n[Truncated reasoning tail before cutoff (no actions were"
+        f" executed):\n...{tail}]"
+    )
+  return msg
+
+
 def trace_turn(turn_idx: int, reply: Reply) -> None:
   """Emits one non-behavioral JSONL trace line to stderr when TRACE_STDERR=1."""
   try:
@@ -900,7 +957,8 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    turn_idx, nudges, head = 0, 0, ""
+    turn_idx, nudges, length_cuts, head = 0, 0, 0, ""
+    recovery_msg_added, recovery_base_user = False, None
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -930,7 +988,8 @@ class Agent:
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
-          nudges, head = 0, head + reply.text
+          nudges, length_cuts, head = 0, 0, head + reply.text
+          recovery_msg_added, recovery_base_user = False, None
           self.messages.append({
               "role": "user",
               "content": (
@@ -939,6 +998,34 @@ class Agent:
                   " content in files with write_file rather than in a reply."
               ),
           })
+          continue
+        if reply.finish == "length" and length_recovery_enabled():
+          if length_cuts >= MAX_LENGTH_CUTS:
+            return text or self.session.final_message
+          length_cuts += 1
+          await self.session.log(
+              f"length_recovery: attempt {length_cuts}/{MAX_LENGTH_CUTS}"
+              f" (reasoning_chars={len(reply.reasoning or '')})"
+          )
+          nudge_text = build_length_recovery(
+              self.max_output, length_cuts, MAX_LENGTH_CUTS, reply.reasoning
+          )
+          if self.messages and self.messages[-1]["role"] == "user":
+            if recovery_msg_added:
+              self.messages[-1] = {"role": "user", "content": nudge_text}
+            else:
+              if recovery_base_user is None:
+                base = self.messages[-1].get("content")
+                recovery_base_user = base if isinstance(base, str) else ""
+              merged_user = (
+                  f"{recovery_base_user}\n\n{nudge_text}"
+                  if recovery_base_user
+                  else nudge_text
+              )
+              self.messages[-1] = {"role": "user", "content": merged_user}
+          else:
+            self.messages.append({"role": "user", "content": nudge_text})
+            recovery_msg_added = True
           continue
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
@@ -951,7 +1038,8 @@ class Agent:
             ),
         })
         continue
-      nudges, head = 0, ""
+      nudges, length_cuts, head = 0, 0, ""
+      recovery_msg_added, recovery_base_user = False, None
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
