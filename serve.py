@@ -22,8 +22,9 @@ message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+`COMPACT_AT_TOKENS` (default `150000`), `REASONING_EFFORT` (default `max`
+for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
+`LENGTH_RECOVERY` (default `1`), and `COT_DISCIPLINE` (default `1`).
 """
 
 from __future__ import annotations
@@ -145,6 +146,29 @@ container, so they are real files of that format.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+COT_DISCIPLINE_RULES = (
+    "\n- Keep hidden reasoning brief; offload multi-step math, geometry,"
+    " table lookups, and sweeps into short Python scripts executed via bash."
+    "\n- Generate a minimal, structurally valid deliverable at the exact"
+    " target path and check its format and contract early before optimizing."
+)
+
+
+def cot_discipline_enabled() -> bool:
+  """Returns whether CoT-offload and early-deliverable discipline is enabled."""
+  return os.environ.get("COT_DISCIPLINE", "1").strip() != "0"
+
+
+def build_system_prompt(workdir: str, mcp: str, minutes: int | str) -> str:
+  """Formats `SYSTEM`, appending `COT_DISCIPLINE_RULES` when enabled."""
+  prompt = SYSTEM.format(workdir=workdir, mcp=mcp, minutes=minutes)
+  if not cot_discipline_enabled():
+    return prompt
+  marker = "\n\nWhen the work is done,"
+  if marker in prompt:
+    return prompt.replace(marker, f"{COT_DISCIPLINE_RULES}{marker}", 1)
+  return f"{prompt}{COT_DISCIPLINE_RULES}"
 
 MCP_DIRECT = """
 
@@ -798,6 +822,7 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
 
 
 MAX_LENGTH_CUTS = 4
+MAX_TOTAL_LENGTH_CUTS = 8
 
 
 def length_recovery_enabled() -> bool:
@@ -828,24 +853,63 @@ def sanitize_reasoning_tail(
 
 
 def build_length_recovery(
-    max_output: int, attempt: int, max_attempts: int, reasoning: str | None
+    max_output: int,
+    attempt: int,
+    max_attempts: int,
+    reasoning: str | None,
+    total_cuts: int | None = None,
+    max_total_cuts: int | None = None,
+    cot_discipline: bool | None = None,
 ) -> str:
   """Builds a domain-agnostic user recovery nudge after a CoT length cutoff."""
+  use_cot = (
+      cot_discipline_enabled() if cot_discipline is None else cot_discipline
+  )
   tail = sanitize_reasoning_tail(reasoning)
-  urgent = (
-      " Keep reasoning to a few sentences and invoke a tool immediately."
-      if attempt >= 2
-      else ""
-  )
-  msg = (
-      f"Your previous turn hit the {max_output}-token output limit inside "
-      "internal reasoning before emitting any tool call or visible output, "
-      f"so nothing was executed or saved (recovery {attempt}/{max_attempts}). "
-      "Do not solve the whole problem in thought. Break the problem into "
-      "smaller steps and immediately emit a bash or write_file call "
-      "(for example, write and run a small script to inspect, compute, or "
-      f"save intermediate progress).{urgent}"
-  )
+  if not use_cot:
+    urgent = (
+        " Keep reasoning to a few sentences and invoke a tool immediately."
+        if attempt >= 2
+        else ""
+    )
+    msg = (
+        f"Your previous turn hit the {max_output}-token output limit inside "
+        "internal reasoning before emitting any tool call or visible output, "
+        f"so nothing was executed or saved (recovery {attempt}/{max_attempts}). "
+        "Do not solve the whole problem in thought. Break the problem into "
+        "smaller steps and immediately emit a bash or write_file call "
+        "(for example, write and run a small script to inspect, compute, or "
+        f"save intermediate progress).{urgent}"
+    )
+  else:
+    eff_total = attempt if total_cuts is None else total_cuts
+    escalated = attempt >= 2 or eff_total >= 2
+    session_part = (
+        f", session {eff_total}/{max_total_cuts}"
+        if max_total_cuts is not None
+        else ""
+    )
+    counter = f"recovery {attempt}/{max_attempts}{session_part}"
+    if escalated:
+      directive = (
+          "Stop all in-thought calculation, derivations, and full-solution "
+          "planning immediately. Limit hidden reasoning to 2-3 sentences, "
+          "emit a short Python script via bash right now to compute or test "
+          "the next step, and create a minimal structurally valid deliverable "
+          "at the exact target path now if you have not written one yet."
+      )
+    else:
+      directive = (
+          "Keep hidden reasoning brief; do not solve multi-step math, "
+          "geometry, or table lookups in thought. Immediately emit a short "
+          "Python script via bash or write_file to inspect, compute, and save "
+          "an initial valid deliverable early."
+      )
+    msg = (
+        f"Your previous turn hit the {max_output}-token output limit inside "
+        "internal reasoning before emitting any tool call or visible output, "
+        f"so nothing was executed or saved ({counter}). {directive}"
+    )
   if tail:
     msg += (
         "\n\n[Truncated reasoning tail before cutoff (no actions were"
@@ -948,16 +1012,16 @@ class Agent:
     self.messages = [
         {
             "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
+            "content": build_system_prompt(
+                self.session.workdir,
+                mcp,
+                int(left / 60) if left else "unlimited",
             ),
         },
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    turn_idx, nudges, length_cuts, head = 0, 0, 0, ""
+    turn_idx, nudges, length_cuts, total_length_cuts, head = 0, 0, 0, 0, ""
     recovery_msg_added, recovery_base_user = False, None
     while True:
       left = self.session.time_left()
@@ -1000,15 +1064,31 @@ class Agent:
           })
           continue
         if reply.finish == "length" and length_recovery_enabled():
-          if length_cuts >= MAX_LENGTH_CUTS:
+          cot_disc = cot_discipline_enabled()
+          if length_cuts >= MAX_LENGTH_CUTS or (
+              cot_disc and total_length_cuts >= MAX_TOTAL_LENGTH_CUTS
+          ):
+            await self.session.log(
+                "length_recovery: cap reached"
+                f" (consecutive {length_cuts}/{MAX_LENGTH_CUTS},"
+                f" total {total_length_cuts}/{MAX_TOTAL_LENGTH_CUTS})"
+            )
             return text or self.session.final_message
           length_cuts += 1
+          total_length_cuts += 1
           await self.session.log(
               f"length_recovery: attempt {length_cuts}/{MAX_LENGTH_CUTS}"
+              f" total {total_length_cuts}/{MAX_TOTAL_LENGTH_CUTS}"
               f" (reasoning_chars={len(reply.reasoning or '')})"
           )
           nudge_text = build_length_recovery(
-              self.max_output, length_cuts, MAX_LENGTH_CUTS, reply.reasoning
+              self.max_output,
+              length_cuts,
+              MAX_LENGTH_CUTS,
+              reply.reasoning,
+              total_cuts=total_length_cuts,
+              max_total_cuts=MAX_TOTAL_LENGTH_CUTS,
+              cot_discipline=cot_disc,
           )
           if self.messages and self.messages[-1]["role"] == "user":
             if recovery_msg_added:
