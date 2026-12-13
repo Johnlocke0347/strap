@@ -24,7 +24,8 @@ OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), `REASONING_EFFORT` (default `max`
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
-`LENGTH_RECOVERY` (default `1`), and `COT_DISCIPLINE` (default `1`).
+`LENGTH_RECOVERY` (default `1`), `COT_DISCIPLINE` (default `1`),
+`CONVERGENCE_GUARD` (default `1`), and `MAX_AGENT_TURNS` (default `120`).
 """
 
 from __future__ import annotations
@@ -183,6 +184,38 @@ to run it.
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
 continue without them: what the task requires, what you found in the files, every file you created or changed (with \
 its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+
+DEFAULT_MAX_AGENT_TURNS = 120
+
+SUMMARY_CONVERGENCE_ADDENDUM = (
+    " Explicitly list which required deliverables already exist at their exact"
+    " target paths, which requirements or checks have already been verified (do"
+    " not re-audit verified items), and the concrete remaining steps before"
+    " finishing."
+)
+
+
+def convergence_guard_enabled() -> bool:
+  """Returns whether Intervention 3 convergence & circuit-breaker guards are on."""
+  return os.environ.get("CONVERGENCE_GUARD", "1").strip() != "0"
+
+
+def max_agent_turns() -> int:
+  """Returns the working turn cap (`0` disables the turn cap)."""
+  if not convergence_guard_enabled():
+    return 0
+  raw = os.environ.get("MAX_AGENT_TURNS", str(DEFAULT_MAX_AGENT_TURNS)).strip()
+  try:
+    return max(0, int(raw))
+  except ValueError:
+    return DEFAULT_MAX_AGENT_TURNS
+
+
+def build_summary_prompt() -> str:
+  """Returns `SUMMARY_PROMPT`, adding convergence guidance when enabled."""
+  if not convergence_guard_enabled():
+    return SUMMARY_PROMPT
+  return f"{SUMMARY_PROMPT}{SUMMARY_CONVERGENCE_ADDENDUM}"
 
 
 def tool(
@@ -860,10 +893,16 @@ def build_length_recovery(
     total_cuts: int | None = None,
     max_total_cuts: int | None = None,
     cot_discipline: bool | None = None,
+    convergence_guard: bool | None = None,
 ) -> str:
   """Builds a domain-agnostic user recovery nudge after a CoT length cutoff."""
   use_cot = (
       cot_discipline_enabled() if cot_discipline is None else cot_discipline
+  )
+  use_conv = (
+      convergence_guard_enabled()
+      if convergence_guard is None
+      else convergence_guard
   )
   tail = sanitize_reasoning_tail(reasoning)
   if not use_cot:
@@ -890,6 +929,15 @@ def build_length_recovery(
         else ""
     )
     counter = f"recovery {attempt}/{max_attempts}{session_part}"
+    if use_conv and attempt >= 2:
+      return (
+          f"Your last {attempt} turn(s) hit the {max_output}-token hidden "
+          f"reasoning limit with zero tool calls ({counter}). Do NOT review "
+          "constraints or plan the full solution in thought. Think at most "
+          "1-2 sentences and immediately emit one short bash call (a Python "
+          "script under 20 lines) for a single concrete step or to write a "
+          "minimal structurally valid deliverable at the exact target path."
+      )
     if escalated:
       directive = (
           "Stop all in-thought calculation, derivations, and full-solution "
@@ -1023,10 +1071,16 @@ class Agent:
     # head: the text of an answer cut off at the output limit
     turn_idx, nudges, length_cuts, total_length_cuts, head = 0, 0, 0, 0, ""
     recovery_msg_added, recovery_base_user = False, None
+    turn_limit, turn_notice_sent = max_agent_turns(), False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      if turn_limit and turn_idx >= turn_limit:
+        await self.session.log(
+            f"convergence_guard: turn limit {turn_idx}/{turn_limit} reached"
+        )
+        return await self.finish("You have reached the working turn budget.")
       try:
         reply = await self.complete(head=head)
         turn_idx += 1
@@ -1089,6 +1143,7 @@ class Agent:
               total_cuts=total_length_cuts,
               max_total_cuts=MAX_TOTAL_LENGTH_CUTS,
               cot_discipline=cot_disc,
+              convergence_guard=convergence_guard_enabled(),
           )
           if self.messages and self.messages[-1]["role"] == "user":
             if recovery_msg_added:
@@ -1137,6 +1192,19 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if (
+          turn_limit
+          and not turn_notice_sent
+          and turn_idx >= max(1, int(turn_limit * 0.8))
+      ):
+        turn_notice_sent = True
+        rem = max(0, turn_limit - turn_idx)
+        self.messages[-1]["content"] += (
+            f"\n[Turn budget notice: {rem} turns remaining. Finalize and"
+            " verify every required deliverable at its exact target path,"
+            " avoid redundant re-audits, and reply with your final summary"
+            " once ready.]"
+        )
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1149,13 +1217,22 @@ class Agent:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
-    self.messages.append({
-        "role": "user",
-        "content": (
-            f"{why} Stop working now and answer with your final "
-            "summary: what you delivered, where, and the key results."
-        ),
-    })
+    wrap_up = (
+        f"{why} Stop working now and answer with your final "
+        "summary: what you delivered, where, and the key results."
+    )
+    if self.messages and self.messages[-1]["role"] == "user":
+      base = self.messages[-1].get("content")
+      self.messages[-1] = {
+          "role": "user",
+          "content": (
+              f"{base}\n\n{wrap_up}"
+              if isinstance(base, str) and base
+              else wrap_up
+          ),
+      }
+    else:
+      self.messages.append({"role": "user", "content": wrap_up})
     left = self.session.time_left()
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
     # least 5
@@ -1935,7 +2012,8 @@ class Agent:
       return bool(cuts)
     try:
       notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+          self.messages[:cut]
+          + [{"role": "user", "content": build_summary_prompt()}],
           "none",
           self.finish_margin,
       )
