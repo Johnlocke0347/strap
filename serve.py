@@ -26,7 +26,8 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
 `LENGTH_RECOVERY` (default `1`), `COT_DISCIPLINE` (default `1`),
 `CONVERGENCE_GUARD` (default `1`), `VISION_READ` (default `1`),
-`EXIT_AUDIT` (default `1`), and `MAX_AGENT_TURNS` (default `120`).
+`EXIT_AUDIT` (default `1`), `EXIT_INVENTORY` (default `1`), and
+`MAX_AGENT_TURNS` (default `120`).
 """
 
 from __future__ import annotations
@@ -37,7 +38,9 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
+import time
 import types
 from typing import Any
 
@@ -205,7 +208,13 @@ def convergence_guard_enabled() -> bool:
 def max_agent_turns() -> int:
   """Returns the working turn cap (`0` disables the turn cap)."""
   if not convergence_guard_enabled():
-    return 0
+    raw = os.environ.get("MAX_AGENT_TURNS", "").strip()
+    if not raw:
+      return 0
+    try:
+      return max(0, int(raw))
+    except ValueError:
+      return 0
   raw = os.environ.get("MAX_AGENT_TURNS", str(DEFAULT_MAX_AGENT_TURNS)).strip()
   try:
     return max(0, int(raw))
@@ -224,7 +233,7 @@ def build_turn_budget_notice(
     turn_idx: int, turn_limit: int, already_warned: bool
 ) -> str:
   """Builds a turn-budget notice with a compaction-proof final countdown."""
-  if turn_limit <= 0:
+  if not convergence_guard_enabled() or turn_limit <= 0:
     return ""
   rem = max(0, turn_limit - turn_idx)
   if 1 <= rem <= 5:
@@ -249,8 +258,11 @@ def build_turn_budget_notice(
 MAX_IMAGE_BYTES = 3_000_000
 IMAGE_EST_TOKENS = 1600
 KEEP_RECENT_IMAGES = 2
+EXIT_INVENTORY_TIMEOUT_SEC = 15
+EXIT_INVENTORY_MAX_CHARS = 1500
 IMAGE_UNSUPPORTED = re.compile(
-    r"image(?:_url|\s+input|\s+content)?|vision|multimodal|input_image",
+    r"image(?:_url|\s+input|\s+content)?|vision|multimodal|input_image"
+    r"|alternat\w*\s+between\s+user|function\s+response\s+turn",
     re.I,
 )
 EXIT_AUDIT_PROMPT = (
@@ -264,6 +276,109 @@ EXIT_AUDIT_PROMPT = (
     "3. If anything is missing or incomplete, patch and re-verify it now;"
     " otherwise reply with your concise final summary."
 )
+EXIT_INVENTORY_SCRIPT = """
+import ast, csv, json, logging, os, sys, zipfile
+wd = sys.argv[1]
+t0 = int(sys.argv[2])
+roots = [wd]
+parent_out = os.path.join(os.path.dirname(wd.rstrip("/")), "output")
+if parent_out and parent_out not in roots and os.path.isdir(parent_out):
+  roots.append(parent_out)
+if wd != "/app/files" and os.path.isdir("/app/output") and "/app/output" not in roots:
+  roots.append("/app/output")
+skip_dirs = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
+out_dirs = {"output", "outputs", "submission", "deliverables"}
+items = []
+seen = set()
+for root in roots:
+  if not os.path.isdir(root):
+    continue
+  base_d = root.rstrip("/").count("/")
+  for dp, dns, fns in os.walk(root):
+    dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
+    depth = dp.rstrip("/").count("/") - base_d
+    if depth >= 4:
+      dns[:] = []
+    parts = set(p.lower() for p in dp.split("/") if p)
+    in_out = bool(parts & out_dirs)
+    for fn in fns:
+      if fn.startswith("."):
+        continue
+      fp = os.path.join(dp, fn)
+      if fp in seen:
+        continue
+      seen.add(fp)
+      try:
+        st = os.stat(fp)
+      except OSError:
+        continue
+      if in_out or st.st_mtime >= t0 - 2:
+        items.append((st.st_mtime, st.st_size, fp))
+items.sort(key=lambda x: (-x[0], x[2]))
+if not items:
+  print(f"[Deliverable inventory check (auto)] No new or output/submission files detected under {wd}.")
+  raise SystemExit(0)
+class _Cap(logging.Handler):
+  def __init__(self):
+    super().__init__()
+    self.errs = []
+  def emit(self, rec):
+    self.errs.append(self.format(rec).replace("\\n", " ")[:100])
+def chk(fp, sz):
+  if sz == 0:
+    return "EMPTY (0 B)"
+  ext = os.path.splitext(fp)[1].lower()
+  try:
+    if ext in (".zip", ".docx", ".xlsx"):
+      with zipfile.ZipFile(fp) as zf:
+        names = zf.namelist()
+        if not names:
+          return "ZIP EMPTY"
+        bad = zf.testzip()
+        return f"ZIP CORRUPT ({bad})" if bad else f"zip ok ({len(names)} files)"
+    if ext == ".json":
+      with open(fp, errors="replace") as f:
+        json.load(f)
+      return "json ok"
+    if ext == ".csv":
+      with open(fp, newline="", errors="replace") as f:
+        rc = sum(1 for _ in csv.reader(f))
+      return f"csv ok ({rc} rows)" if rc > 0 else "CSV EMPTY"
+    if ext == ".pdf":
+      with open(fp, "rb") as f:
+        hd = f.read(8)
+      return "pdf ok" if hd.startswith(b"%PDF-") and sz > 100 else "PDF INVALID"
+    if ext == ".py":
+      with open(fp, errors="replace") as f:
+        ast.parse(f.read())
+      return "py syntax ok"
+    if ext == ".ifc":
+      try:
+        import ifcopenshell, ifcopenshell.validate
+      except Exception:
+        return "ifc present"
+      lg = logging.getLogger("ifc_inv")
+      lg.handlers = []
+      lg.propagate = False
+      lg.setLevel(logging.ERROR)
+      h = _Cap()
+      lg.addHandler(h)
+      m = ifcopenshell.open(fp)
+      ifcopenshell.validate.validate(m, lg)
+      if not h.errs:
+        return "ifc schema ok"
+      samp = "; ".join(h.errs[:3])
+      return f"IFC ERRORS ({len(h.errs)}; first 3: {samp})"
+  except Exception as exc:
+    return f"ERR ({type(exc).__name__}: {str(exc)[:60]})"
+  return f"{sz} B ok"
+lines = ["[Deliverable inventory check (auto)]"]
+for _, sz, fp in items[:20]:
+  lines.append(f"- {fp} ({sz} B): {chk(fp, sz)}")
+if len(items) > 20:
+  lines.append(f"... (+{len(items) - 20} more files)")
+print("\\n".join(lines))
+""".strip()
 
 
 def vision_read_enabled() -> bool:
@@ -274,6 +389,11 @@ def vision_read_enabled() -> bool:
 def exit_audit_enabled() -> bool:
   """Returns whether the single-shot pre-exit audit check is enabled."""
   return os.environ.get("EXIT_AUDIT", "1") != "0"
+
+
+def exit_inventory_enabled() -> bool:
+  """Returns whether pre-exit deterministic deliverable inventory is enabled."""
+  return os.environ.get("EXIT_INVENTORY", "1") != "0"
 
 
 def detect_image_mime(data: bytes) -> str | None:
@@ -1233,9 +1353,11 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
+    start_epoch = int(time.time())
     turn_idx, nudges, length_cuts, total_length_cuts, head = 0, 0, 0, 0, ""
     recovery_msg_added, recovery_base_user = False, None
-    turn_limit, turn_notice_sent, exit_audit_done = max_agent_turns(), False, False
+    turn_limit, turn_notice_sent = max_agent_turns(), False
+    urgent_inventory_sent, exit_audit_done = False, False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1346,17 +1468,19 @@ class Agent:
           await self.session.log(
               f"exit_audit: triggered at turn {turn_idx}/{turn_limit}"
           )
+          inv = await self.collect_deliverable_inventory(start_epoch)
+          audit_prompt = (
+              f"{EXIT_AUDIT_PROMPT}\n\n{inv}" if inv else EXIT_AUDIT_PROMPT
+          )
           if self.messages and self.messages[-1]["role"] == "user":
             self.messages[-1] = {
                 "role": "user",
                 "content": merge_user_content(
-                    self.messages[-1].get("content"), EXIT_AUDIT_PROMPT
+                    self.messages[-1].get("content"), audit_prompt
                 ),
             }
           else:
-            self.messages.append(
-                {"role": "user", "content": EXIT_AUDIT_PROMPT}
-            )
+            self.messages.append({"role": "user", "content": audit_prompt})
           continue
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
@@ -1398,6 +1522,16 @@ class Agent:
       if notice:
         turn_notice_sent = True
         self.messages[-1]["content"] += notice
+        if (
+            convergence_guard_enabled()
+            and not urgent_inventory_sent
+            and turn_limit > 0
+            and 1 <= (turn_limit - turn_idx) <= 5
+        ):
+          urgent_inventory_sent = True
+          inv = await self.collect_deliverable_inventory(start_epoch)
+          if inv:
+            self.messages[-1]["content"] += f"\n{inv}"
       if self._pending_images:
         imgs = list(self._pending_images)
         self._pending_images.clear()
@@ -2183,6 +2317,39 @@ class Agent:
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def collect_deliverable_inventory(self, start_epoch: int) -> str:
+    """Runs a silent read-only deliverable inventory inside the task container.
+
+    Args:
+      start_epoch: Unix epoch timestamp captured when `Agent.run()` started.
+
+    Returns:
+      A compact `[Deliverable inventory check (auto)]` block, or `""` when
+      disabled, near timeout, or unavailable.
+    """
+    if not exit_inventory_enabled() or not hasattr(self.session, "exec"):
+      return ""
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 20:
+      return ""
+    cmd = (
+        "python3 -c "
+        f"{shlex.quote(EXIT_INVENTORY_SCRIPT)} "
+        f"{shlex.quote(self.session.workdir)} {int(start_epoch)}"
+    )
+    try:
+      result = await self.session.exec(cmd, EXIT_INVENTORY_TIMEOUT_SEC)
+    except Exception:  # pylint: disable=broad-exception-caught
+      return ""
+    if not isinstance(result, dict) or result.get("timed_out"):
+      return ""
+    out = (result.get("output") or "").strip()
+    if not out or result.get("exit_code") != 0:
+      return ""
+    if len(out) > EXIT_INVENTORY_MAX_CHARS:
+      return out[: EXIT_INVENTORY_MAX_CHARS - 20] + "\n[... truncated ...]"
+    return out
 
   async def write_file(
       self, path: str, content: str, append: bool = False
