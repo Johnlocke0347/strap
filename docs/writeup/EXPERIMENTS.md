@@ -14,27 +14,28 @@ Machine-readable full ledger: [`runs.json`](runs.json) and [`runs.csv`](runs.csv
 
 ---
 
-## 2. Controlled Ablation Ladder (`deepseek-v4p1-flash`, default `max` effort)
+## 2. Controlled Ablation Ladder (`deepseek-v4p1-flash`, default `max` effort unless noted)
 
 Every ablation isolates a single harness mechanism on identical models, tasks, and hardware:
 
-| Phase / Commit | Harness Config | Task | `MAX_AGENT_TURNS` | Score | Verdict / Submetrics | Turns (`len_empty`) | Cache % | Agent Cost |
-|---|---|---|---|---:|---|---:|---:|---:|
-| **R0** (`b4e5d02`) | Unmodified baseline + `TRACE_STDERR` | `data-center-site-model` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` (exited loop) | 5 (5) | — | `$0.2740` |
-| **AB1** (`b2ddce9`) | `+ LENGTH_RECOVERY=1` | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 15 (11) | — | `$0.5036` |
-| **AB2** (`5cb9f56`) | `+ COT_DISCIPLINE=1` | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 8 (5) | 80.1% | `$0.1968` |
-| **AB3** (`2e21625`) | `+ CONVERGENCE_GUARD=1` (CoT breaker) | `data-center-site-model` | 100 | `0.0000` | **`1_schema PASS` (7-bldg IFC)**; `2_geometry FAIL` | 71 (9) | 88.9% | `$0.8050` |
-| **R0** (`b4e5d02`) | Unmodified baseline + `TRACE_STDERR` | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` (exited loop) | 7 (7) | — | `$0.3400` |
-| **AB1** (`b2ddce9`) | `+ LENGTH_RECOVERY=1` | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 18 (7) | — | `$0.3740` |
-| **CTRL** (`5cb9f56`) | `LENGTH_RECOVERY=0, COT_DISCIPLINE=0` | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 38 (3) | 95.3% | `$0.1740` |
-| **AB2** (`5cb9f56`) | `+ COT_DISCIPLINE=1` (stopped T364) | `roof-deck-design` | unlimited | **`0.2286`** | `valid=1, mean_p=0.571, O_raw=0.7112, prec=0.96 (75 rows)` | 364 (4) | 92.3% | `$1.9978` |
-| **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `wind-diaphragm-shear` | 60 | `0.0000` | `ERR_NO_SUBMISSION` (T60 cut mid-bash) | 60 (0) | 93.6% | `$0.2382` |
-| **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `wind-diaphragm-shear` | 60 | **`0.1492`** | `valid=1.0, mean_p=0.373, O_raw=0.6053 (56.4 KB zip)` | 60 (0) | 93.4% | `$0.2447` |
-| **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `fire-test-validation-memo` | 60 | `0.0000` | `NO_OUTPUT` (T60 `write_file` unexecuted) | 60 (0) | 94.7% | `$0.2200` (+`$0.02j`) |
-| **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `fire-test-validation-memo` | 60 | **`0.5769`** | **`rubric 120.0 / 208.0 pts`** (3-file `output/`) | 59 (0) | 94.3% | `$0.2199` (+`$0.02j`) |
+| Phase / Commit | Harness Config | Model (Effort) | Task | `MAX_AGENT_TURNS` | Score | Verdict / Submetrics | Turns (`len_empty`) | Cache % | Agent Cost |
+|---|---|---|---|---|---:|---|---:|---:|---:|
+| **R0** (`b4e5d02`) | Unmodified baseline + `TRACE_STDERR` | `deepseek-v4p1-flash` (`max`) | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 6 (3) | 74.1% | `$0.1193` |
+| **R1** (`b4e5d02`) | Unmodified baseline + `TRACE_STDERR` | `deepseek-v4p1-flash` (`high`) | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 5 (3) | 71.2% | `$0.1191` |
+| **R2** (`b4e5d02`) | Unmodified baseline + `TRACE_STDERR` | `glm-5p3` (`max`) | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 6 (3) | 76.0% | `$0.4456` |
+| **AB1** (`b2ddce9`) | `+ LENGTH_RECOVERY=1` | `deepseek-v4p1-flash` (`max`) | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 24 (11) | 92.3% | `$0.5036` |
+| **AB2** (`5cb9f56`) | `+ COT_DISCIPLINE=1` | `deepseek-v4p1-flash` (`max`) | `data-center-site-model` | unlimited | `0.0000` | `EXTRACTION_FAILED (file:no_buildings)` | 8 (5) | 80.1% | `$0.1968` |
+| **AB3** (`2e21625`) | `+ CONVERGENCE_GUARD=1` (CoT breaker) | `deepseek-v4p1-flash` (`max`) | `data-center-site-model` | 100 | `0.0000` | **`1_schema PASS` (7-bldg IFC)**; `2_geometry FAIL` | 71 (9) | 88.9% | `$0.8050` |
+| **CTRL** (`5cb9f56`) | `LENGTH_RECOVERY=0, COT_DISCIPLINE=0` | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 38 (3) | 95.3% | `$0.1740` |
+| **AB1** (`b2ddce9`) | `+ LENGTH_RECOVERY=1` | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 24 (7) | 92.7% | `$0.3044` |
+| **AB2** (`5cb9f56`) | `+ COT_DISCIPLINE=1` (stopped T364) | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | **`0.2286`** | `valid=1, mean_p=0.571, O_raw=0.7112, prec=0.96 (75 rows)` | 364 (4) | 92.3% | `$1.9978` |
+| **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `deepseek-v4p1-flash` (`max`) | `wind-diaphragm-shear` | 60 | `0.0000` | `ERR_NO_SUBMISSION` (T60 cut mid-bash) | 60 (0) | 93.6% | `$0.2382` |
+| **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `deepseek-v4p1-flash` (`max`) | `wind-diaphragm-shear` | 60 | **`0.1492`** | `valid=1.0, mean_p=0.373, O_raw=0.6053 (56.4 KB zip)` | 60 (0) | 93.4% | `$0.2447` |
+| **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `deepseek-v4p1-flash` (`max`) | `fire-test-validation-memo` | 60 | `0.0000` | `NO_OUTPUT` (T60 `write_file` unexecuted) | 60 (0) | 94.7% | `$0.2200` (+`$0.02j`) |
+| **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `deepseek-v4p1-flash` (`max`) | `fire-test-validation-memo` | 60 | **`0.5769`** | **`rubric 120.0 / 208.0 pts`** (3-file `output/`) | 59 (0) | 94.3% | `$0.2199` (+`$0.02j`) |
 
 ### Key Causal Findings
-1. **Intervention 1 (`LENGTH_RECOVERY`, `b2ddce9`)** prevents premature empty-turn exits (`R0` stopping at 5–7 turns with zero files), though unconstrained hidden CoT re-entry still caused `AB1-RDD` (`0.0000`) and `AB1-DCSM` (`11` empty cuts).
+1. **Intervention 1 (`LENGTH_RECOVERY`, `b2ddce9`)** prevents premature Groundhog-Day empty-turn exits (`R0`/`R1`/`R2` stopping after `5–6` turns with zero writes across both DeepSeek and GLM), though unconstrained hidden CoT re-entry still left `AB1-RDD` (`0.0000`, `24t`, `7` empty cuts) and `AB1-DCSM` (`24t`, `11` empty cuts).
 2. **Intervention 2 (`COT_DISCIPLINE`, `5cb9f56`)** — brief hidden reasoning + Python script offload + early minimal deliverable + cumulative cutoff escalation (`MAX_TOTAL_LENGTH_CUTS=8`) — created a clean 3-way causal separation on `roof-deck-design`: `CTRL-LR0 (0.0000)` vs `AB1 (0.0000)` vs **`AB2 (0.2286, 75-row register at 0.96 precision)`**, and cut `AB2-DCSM` cost by `61%` (`$0.5036 -> $0.1968`). However, unlimited turns let `AB2-RDD` spend `364` turns (`$1.9978`) in post-compaction polishing.
 3. **Intervention 3 (`CONVERGENCE_GUARD` v1, `2e21625`)** omitted the `[Truncated reasoning tail]` re-primer on consecutive cutoffs (`attempt >= 2`), directly breaking the geometry-math spiral on `data-center-site-model` (`EXTRACTION_FAILED: file:no_buildings` -> valid `10,657 B` 7-building IFC passing `1_schema`, `71` turns), and bounded per-task turns via `MAX_AGENT_TURNS`.
 4. **Intervention 3b (`CONVERGENCE_GUARD` v2, `8bda053`)** fixed a subtle failure observed in Phase 3 (`P3-FTVM` and `P3-WDS`): a one-shot 80% notice at Turn 48 was lost to Turn 55–56 compaction, causing Turn 60 to terminate mid-tool-call before packaging `output/`. Replacing it with a 75% advisory, resetting `turn_notice_sent = False` on `compact()`, and emitting a compaction-proof `[URGENT]` countdown on every turn of the final 5 tool turns flipped **`wind-diaphragm-shear` (`0.0000 -> 0.1492`)** and **`fire-test-validation-memo` (`0.0000 -> 0.5769`)** at `~$0` extra cost (`+$0.0065` and `-$0.0001`).
