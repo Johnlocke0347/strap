@@ -199,3 +199,16 @@ Target file: `serve.py` (gated via `COT_DISCIPLINE` env var defaulting to `"1"` 
   - `wind-diaphragm-shear`: DeepSeek **`0.1492`**, GLM-5.3-Flash `0.0000` (`ERR_NO_SUBMISSION`).
 - **Full Verified Logs & Writeup Tables:** See [`docs/writeup/EXPERIMENTS.md`](writeup/EXPERIMENTS.md), [`docs/writeup/runs.json`](writeup/runs.json), and [`docs/writeup/runs.csv`](writeup/runs.csv).
 
+---
+
+## 7. Final Stage-1 Status (`5e1df45` Frozen, `44` Completed Runs, `$17.3494` Combined Spend)
+
+- **Frozen Commit (`5e1df45`):** Added **Intervention 5b (`EXIT_INVENTORY=1`)** (15s silent container probe surfacing modified/output paths, byte sizes, `zipfile.testzip()` health, `.csv`/`.json`/`.pdf`/`.py` checks, and `ifcopenshell.validate` errors into `EXIT_AUDIT` and once during final-5 countdown) plus Gemini role-alternation 400 fallback in `drop_images()` (`IMAGE_UNSUPPORTED`) and `MAX_AGENT_TURNS` honoring when `CONVERGENCE_GUARD=0`.
+- **Dual Vertex Wire Validation (`litellm==1.90.0`):** Offline unit + wire suite passed cleanly for BOTH `google-cloud/claude-opus-5-5` (`AnthropicConfig`, `drop_params=False`, `EFFORT=max`, `CACHE_MARK=True` on `content[-1]`) AND `google-cloud/gemini-4-neon` (`effort_default.HIGHEST['gemini']=='high'`, `VertexGeminiConfig` + `_transform_request_body`, `drop_params=True`, `CACHE_MARK=False`), with disposable `kit validate` passing on both `google-cloud/claude-opus-5-5` (pinned in [`submission.yaml`](../submission.yaml)) and `google-cloud/gemini-4-neon`.
+- **`5e1df45` Evaluation Wave (`18` runs, `$6.2563` incremental spend vs `$11.50` cap):**
+  - **17/17 Single-Container Dev Coverage:** `11/17` (`64.7%`) non-zero, **mean `0.2069`** (`PA-CWF` `0.2444`, `PA-D26` `0.1869`, `PA-EOR` `0.1769`, `PA-SDS` `0.1529`, `PA-DTO` `0.0348`; remaining `6` zeros = `3 ERR_NO_SUBMISSION`, `2 ERR_EXEC`, `1 2_geometry FAIL`).
+  - **`n=5` Matched Controls (`deepseek-v4p1-flash`):** Unmodified baseline mean **`0.0000` (`0/5`) -> `0.2664` (`4/5` non-zero, `+0.2664`)**, adding `CTRL-PA1 -> PA-CWF` (`0.0000 -> 0.2444`) and `CTRL-PA2 -> PA-EOR` (`0.0000 -> 0.1769`).
+  - **3-Family Cross-Model Extensions:** `P4b-GLM-FEM` **`0.3441`** (`glm-5p3-flash`), `P4b-QWEN-FTVM` **`0.6442`** (`qwen4-max`, `16t`, `$0.2675`), and `P4b-QWEN-PA1` **`0.3389`** (`qwen4-max`, `50t`, `$1.3619`).
+- **Stage-1 Deliverable Ready:** [`docs/writeup/STAGE1_WRITEUP.md`](writeup/STAGE1_WRITEUP.md) (`<= 2,000` words, 4 figures verified via [`runs.json`](writeup/runs.json)/[`runs.csv`](writeup/runs.csv)). Note: before switching `submission.yaml` to `google-cloud/gemini-4-neon` (optional Pareto candidate), run a live Vertex `kit check` smoke test once GCP credentials are attached.
+
+
