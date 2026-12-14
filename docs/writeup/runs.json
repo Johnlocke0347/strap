@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-14T06:22Z",
+  "generated_at": "2026-12-14T08:56Z",
   "prior_baselines": [
     {
       "run_id": "R0",
@@ -143,6 +143,14 @@
       "model": "deepseek-v4p1-flash",
       "note": "First Harbor attempt killed at 600s non-daemon limit (nft kernel unsupported)",
       "cost_usd": 0.1193
+    },
+    {
+      "run_id": "vision-probe-live",
+      "phase": "overhead",
+      "commit": "184eee0",
+      "model": "glm-5p3-flash",
+      "note": "Live PNG vision probe: glm-5p3-flash ($0.000032, Red) & deepseek-v4p1-flash ($0.000140, 64-tok len); $0.0020 conservative incl. 1st aborted probe script",
+      "cost_usd": 0.002
     }
   ],
   "session_runs": [
@@ -424,7 +432,8 @@
         "paper_note": "31 items, 31 present; register_hard fails on 0 (B8 forfeit); mean h=0.912",
         "mean_p": 0.9544,
         "mean_O": 0.6841,
-        "frac_full_compliance": 0.129
+        "frac_full_compliance": 0.129,
+        "combined_score": 0.2988
       }
     },
     {
@@ -462,7 +471,15 @@
         "judge_calls": 1,
         "reward": 0.1574025974025974,
         "paper_note": "O_pkg=0.2350 O'=0.8051 (ungated) precision=1.000; 0/22 items pass every hard family",
-        "mean_p": 0.6272727272727272
+        "mean_p": 0.6272727272727272,
+        "combined_score": 0.1574025974025974,
+        "register_precision": 1.0,
+        "register_recall_hard": 0.92,
+        "package_total_usd": 153198.45,
+        "F23": false,
+        "J1": false,
+        "J2": true,
+        "J3": false
       }
     },
     {
@@ -708,7 +725,15 @@
         "judge_calls": 1,
         "reward": 0.20189981447124306,
         "paper_note": "O_pkg=0.2202 O'=0.5509 (ungated) precision=0.985; 0/22 items pass every hard family",
-        "mean_p": 0.7103896103896103
+        "mean_p": 0.7103896103896103,
+        "combined_score": 0.20189981447124306,
+        "register_precision": 0.9850746268656716,
+        "register_recall_hard": 0.96,
+        "package_total_usd": 163466.39,
+        "F23": true,
+        "J1": false,
+        "J2": true,
+        "J3": true
       }
     },
     {
@@ -778,13 +803,126 @@
         "reward": 0.0,
         "candidate": "no deliverable collected"
       }
+    },
+    {
+      "run_id": "AB4-MEP",
+      "phase": "ablation_4",
+      "commit": "184eee0",
+      "intervention": "VISION_READ=1",
+      "task": "data-hall-mep-routing",
+      "domain": "Civil/MEP",
+      "grading": "checks",
+      "max_turns": "40",
+      "model": "glm-5p3-flash",
+      "status": "completed",
+      "score": 0.0,
+      "raw_reward": 0.0,
+      "verdict": "ERR_VALIDATE (70925 schema/EXPRESS violations, first: With attribute:     <attribute NominalVa)",
+      "turns": 40,
+      "len_empty": 0,
+      "compact_turns": [],
+      "in_tokens": 1467945,
+      "cached_tokens": 1359896,
+      "cache_pct": 92.6,
+      "out_tokens": 85109,
+      "cost_usd": 0.0996,
+      "judge_est_usd": 0.0,
+      "agent_seconds": 679.0,
+      "verifier_seconds": 40.6,
+      "last_turn": "t40:tool_calls:['bash']",
+      "extra": {}
+    },
+    {
+      "run_id": "AB5-LCS",
+      "phase": "ablation_5",
+      "commit": "184eee0",
+      "intervention": "EXIT_AUDIT=1, VISION_READ=1 (hit T60 cap)",
+      "task": "lv-cable-sizing",
+      "domain": "Electrical",
+      "grading": "checks-judge",
+      "max_turns": "60",
+      "model": "deepseek-v4p1-flash",
+      "status": "completed",
+      "score": 0.2738,
+      "raw_reward": 0.27376623376623377,
+      "verdict": "valid=1.0 (O_pkg=0.2349 O'=0.8035 (ungated) precision=0.986; 0/22 items pass every hard family)",
+      "turns": 60,
+      "len_empty": 0,
+      "compact_turns": [
+        39,
+        59
+      ],
+      "in_tokens": 5633484,
+      "cached_tokens": 5027040,
+      "cache_pct": 89.2,
+      "out_tokens": 150538,
+      "cost_usd": 0.3927,
+      "judge_est_usd": 0.02,
+      "agent_seconds": 1272.3,
+      "verifier_seconds": 35.3,
+      "last_turn": "t60:tool_calls:['bash']",
+      "extra": {
+        "exec_status": "ok",
+        "valid": 1.0,
+        "judge_status": "ok",
+        "judge_calls": 1,
+        "reward": 0.1873840445269017,
+        "paper_note": "O_pkg=0.2349 O'=0.8035 (ungated) precision=0.986; 0/22 items pass every hard family",
+        "mean_p": 0.6844155844155844,
+        "combined_score": 0.1873840445269017,
+        "register_precision": 0.9861111111111112,
+        "register_recall_hard": 0.96,
+        "package_total_usd": 153259.87,
+        "F23": true,
+        "J1": false,
+        "J2": true,
+        "J3": false
+      }
+    },
+    {
+      "run_id": "AB5-FTVM",
+      "phase": "ablation_5",
+      "commit": "184eee0",
+      "intervention": "EXIT_AUDIT=1 (fired T50), VISION_READ=1 (T19 image)",
+      "task": "fire-test-validation-memo",
+      "domain": "Mechanical",
+      "grading": "rubric",
+      "max_turns": "60",
+      "model": "deepseek-v4p1-flash",
+      "status": "completed",
+      "score": 0.6442,
+      "raw_reward": 0.6442307692307693,
+      "verdict": "rubric 134.0/208.0",
+      "turns": 56,
+      "len_empty": 1,
+      "compact_turns": [
+        40
+      ],
+      "in_tokens": 4319997,
+      "cached_tokens": 4040090,
+      "cache_pct": 93.5,
+      "out_tokens": 115233,
+      "cost_usd": 0.2465,
+      "judge_est_usd": 0.02,
+      "agent_seconds": 700.9,
+      "verifier_seconds": 105.8,
+      "last_turn": "t56:stop:[]",
+      "extra": {
+        "weighted_points": 134.0,
+        "possible_weighted_points": 208.0,
+        "grading_method": "portable_weighted_rubric_equivalent",
+        "reward": 0.6442307692307693,
+        "candidate": "output/ contract collection (5 file(s), world diffed in the container)"
+      }
     }
   ],
   "session_spend_summary": {
-    "overhead_usd": 0.121,
-    "agent_usd": 8.5595,
-    "judge_est_usd": 0.14,
-    "total_usd": 8.8205,
-    "budget_cap_usd": 8.0
+    "prior_session1_usd": 1.492,
+    "overhead_usd": 0.123,
+    "agent_usd": 9.2983,
+    "judge_est_usd": 0.18,
+    "total_usd": 9.6013,
+    "combined_total_usd": 11.0933,
+    "budget_cap_usd": 10.55
   }
 }
