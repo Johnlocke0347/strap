@@ -218,6 +218,32 @@ def build_summary_prompt() -> str:
   return f"{SUMMARY_PROMPT}{SUMMARY_CONVERGENCE_ADDENDUM}"
 
 
+def build_turn_budget_notice(
+    turn_idx: int, turn_limit: int, already_warned: bool
+) -> str:
+  """Builds a turn-budget notice with a compaction-proof final countdown."""
+  if turn_limit <= 0:
+    return ""
+  rem = max(0, turn_limit - turn_idx)
+  if 1 <= rem <= 5:
+    return (
+        f"\n[URGENT — Turn {turn_idx}/{turn_limit}: ONLY {rem} tool turn(s)"
+        " remaining before tools are disabled! STOP all exploration and"
+        " tuning now. Run your deliverable generator/packager script"
+        " immediately, verify every required output file exists and is"
+        " non-empty at its exact target path, then reply with your final"
+        " summary.]"
+    )
+  if not already_warned and turn_idx >= max(1, int(turn_limit * 0.75)):
+    return (
+        f"\n[Turn budget notice ({turn_idx}/{turn_limit}): {rem} tool turns"
+        " remaining. Finalize and verify every required deliverable at its"
+        " exact target path, avoid redundant re-audits, and reply with your"
+        " final summary once ready.]"
+    )
+  return ""
+
+
 def tool(
     name: str, description: str, required: list[str], **properties: Any
 ) -> dict[str, Any]:
@@ -1192,21 +1218,13 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-      if (
-          turn_limit
-          and not turn_notice_sent
-          and turn_idx >= max(1, int(turn_limit * 0.8))
-      ):
+      notice = build_turn_budget_notice(turn_idx, turn_limit, turn_notice_sent)
+      if notice:
         turn_notice_sent = True
-        rem = max(0, turn_limit - turn_idx)
-        self.messages[-1]["content"] += (
-            f"\n[Turn budget notice: {rem} turns remaining. Finalize and"
-            " verify every required deliverable at its exact target path,"
-            " avoid redundant re-audits, and reply with your final summary"
-            " once ready.]"
-        )
+        self.messages[-1]["content"] += notice
       if self.prompt_tokens > self.compact_at():
-        await self.compact()
+        if await self.compact():
+          turn_notice_sent = False
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
