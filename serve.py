@@ -25,12 +25,14 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), `REASONING_EFFORT` (default `max`
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
 `LENGTH_RECOVERY` (default `1`), `COT_DISCIPLINE` (default `1`),
-`CONVERGENCE_GUARD` (default `1`), and `MAX_AGENT_TURNS` (default `120`).
+`CONVERGENCE_GUARD` (default `1`), `VISION_READ` (default `1`),
+`EXIT_AUDIT` (default `1`), and `MAX_AGENT_TURNS` (default `120`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -242,6 +244,110 @@ def build_turn_budget_notice(
         " final summary once ready.]"
     )
   return ""
+
+
+MAX_IMAGE_BYTES = 3_000_000
+IMAGE_EST_TOKENS = 1600
+KEEP_RECENT_IMAGES = 2
+IMAGE_UNSUPPORTED = re.compile(
+    r"image(?:_url|\s+input|\s+content)?|vision|multimodal|input_image",
+    re.I,
+)
+EXIT_AUDIT_PROMPT = (
+    "[Pre-exit audit] Before wrapping up, perform a quick verification pass:\n"
+    "1. Check that every required deliverable file or archive exists at its"
+    " exact target path on disk, is non-empty, and parses/opens cleanly.\n"
+    "2. Re-read the original task instructions/Task.md line by line and verify"
+    " that every requested standard/code citation, numerical summary, unit,"
+    " table, or client/narrative clause appears inside the final deliverable(s)"
+    " themselves (not only in scratch scripts or chat).\n"
+    "3. If anything is missing or incomplete, patch and re-verify it now;"
+    " otherwise reply with your concise final summary."
+)
+
+
+def vision_read_enabled() -> bool:
+  """Returns whether inline image reading in `read_file` is enabled."""
+  return os.environ.get("VISION_READ", "1") != "0"
+
+
+def exit_audit_enabled() -> bool:
+  """Returns whether the single-shot pre-exit audit check is enabled."""
+  return os.environ.get("EXIT_AUDIT", "1") != "0"
+
+
+def detect_image_mime(data: bytes) -> str | None:
+  """Returns the MIME type for supported raster image magic headers."""
+  if data[:8] == b"\x89PNG\r\n\x1a\n":
+    return "image/png"
+  if data[:3] == b"\xff\xd8\xff":
+    return "image/jpeg"
+  if data[:6] in (b"GIF87a", b"GIF89a"):
+    return "image/gif"
+  if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+    return "image/webp"
+  return None
+
+
+def merge_user_content(base: Any, extra: str) -> Any:
+  """Appends `extra` text to existing string or multimodal block list content."""
+  if not extra:
+    return base if base else ""
+  if isinstance(base, str):
+    return f"{base}\n\n{extra}" if base else extra
+  if isinstance(base, list):
+    blocks = [dict(b) if isinstance(b, dict) else b for b in base]
+    if (
+        blocks
+        and isinstance(blocks[-1], dict)
+        and blocks[-1].get("type") == "text"
+    ):
+      prev = blocks[-1].get("text", "")
+      blocks[-1] = {
+          **blocks[-1],
+          "text": f"{prev}\n\n{extra}" if prev else extra,
+      }
+    else:
+      blocks.append({"type": "text", "text": extra})
+    return blocks
+  return extra
+
+
+def build_tools(vision: bool | None = None) -> list[dict[str, Any]]:
+  """Returns built-in tool schemas, enabling image copy only for VISION_READ=1."""
+  use_vision = vision_read_enabled() if vision is None else vision
+  desc = (
+      "Read a text file or image (PNG/JPEG/GIF/WEBP up to 3 MB) from the task"
+      " container."
+      if use_vision
+      else "Read a text file from the task container."
+  )
+  out = []
+  for t in TOOLS:
+    fn = t.get("function")
+    if isinstance(fn, dict) and fn.get("name") == "read_file":
+      out.append({**t, "function": {**fn, "description": desc}})
+    elif t.get("name") == "read_file":
+      out.append({**t, "description": desc})
+    else:
+      out.append(t)
+  return out
+
+
+def message_tokens(message: dict[str, Any]) -> tuple[int, int]:
+  """Returns `(json_char_count, image_token_estimate)` for a chat message."""
+  clean = {k: v for k, v in message.items() if k != "output_items"}
+  content = clean.get("content")
+  img_tokens = 0
+  if isinstance(content, list):
+    kept = []
+    for b in content:
+      if isinstance(b, dict) and b.get("type") == "image_url":
+        img_tokens += IMAGE_EST_TOKENS
+      else:
+        kept.append(b)
+    clean["content"] = kept
+  return len(json.dumps(clean)), img_tokens
 
 
 def tool(
@@ -565,6 +671,21 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+      idx = next(
+          (
+              j
+              for j in range(len(blocks) - 1, -1, -1)
+              if isinstance(blocks[j], dict) and blocks[j].get("type") == "text"
+          ),
+          len(blocks) - 1,
+      )
+      if isinstance(blocks[idx], dict):
+        blocks[idx] = {**blocks[idx], "cache_control": {"type": "ephemeral"}}
+        out[i] = {**m, "content": blocks}
+      else:
+        out[i] = {**m, "cache_control": {"type": "ephemeral"}}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -593,7 +714,22 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        conv = []
+        for b in content:
+          if isinstance(b, dict) and b.get("type") == "text":
+            conv.append({"type": "input_text", "text": b.get("text", "")})
+          elif isinstance(b, dict) and b.get("type") == "image_url":
+            url = b.get("image_url")
+            conv.append({
+                "type": "input_image",
+                "image_url": url.get("url", "") if isinstance(url, dict) else url,
+            })
+          else:
+            conv.append(b)
+        content = conv
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -1050,7 +1186,9 @@ class Agent:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
-    self.tools = list(TOOLS)
+    self.vision_disabled = not vision_read_enabled()
+    self.tools = build_tools(vision=not self.vision_disabled)
+    self._pending_images: list[tuple[str, str, str]] = []
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -1097,7 +1235,7 @@ class Agent:
     # head: the text of an answer cut off at the output limit
     turn_idx, nudges, length_cuts, total_length_cuts, head = 0, 0, 0, 0, ""
     recovery_msg_added, recovery_base_user = False, None
-    turn_limit, turn_notice_sent = max_agent_turns(), False
+    turn_limit, turn_notice_sent, exit_audit_done = max_agent_turns(), False, False
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1177,27 +1315,65 @@ class Agent:
             else:
               if recovery_base_user is None:
                 base = self.messages[-1].get("content")
-                recovery_base_user = base if isinstance(base, str) else ""
-              merged_user = (
-                  f"{recovery_base_user}\n\n{nudge_text}"
-                  if recovery_base_user
-                  else nudge_text
-              )
-              self.messages[-1] = {"role": "user", "content": merged_user}
+                if isinstance(base, list):
+                  recovery_base_user = [
+                      dict(b) if isinstance(b, dict) else b for b in base
+                  ]
+                else:
+                  recovery_base_user = base if isinstance(base, str) else ""
+              self.messages[-1] = {
+                  "role": "user",
+                  "content": merge_user_content(
+                      recovery_base_user, nudge_text
+                  ),
+              }
           else:
             self.messages.append({"role": "user", "content": nudge_text})
             recovery_msg_added = True
           continue
+        rem_turns = (turn_limit - turn_idx) if turn_limit else 99
+        left_now = self.session.time_left()
+        if (
+            visible(reply.text)
+            and exit_audit_enabled()
+            and not exit_audit_done
+            and rem_turns >= 2
+            and (left_now is None or left_now >= self.finish_margin + 15)
+        ):
+          exit_audit_done = True
+          nudges, length_cuts, head = 0, 0, ""
+          recovery_msg_added, recovery_base_user = False, None
+          await self.session.log(
+              f"exit_audit: triggered at turn {turn_idx}/{turn_limit}"
+          )
+          if self.messages and self.messages[-1]["role"] == "user":
+            self.messages[-1] = {
+                "role": "user",
+                "content": merge_user_content(
+                    self.messages[-1].get("content"), EXIT_AUDIT_PROMPT
+                ),
+            }
+          else:
+            self.messages.append(
+                {"role": "user", "content": EXIT_AUDIT_PROMPT}
+            )
+          continue
         if visible(reply.text) or nudges >= 2:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
-        self.messages.append({
-            "role": "user",
-            "content": (
-                "Continue the task; when it is done, answer with "
-                "your summary of the deliverables."
-            ),
-        })
+        empty_nudge = (
+            "Continue the task; when it is done, answer with "
+            "your summary of the deliverables."
+        )
+        if self.messages and self.messages[-1]["role"] == "user":
+          self.messages[-1] = {
+              "role": "user",
+              "content": merge_user_content(
+                  self.messages[-1].get("content"), empty_nudge
+              ),
+          }
+        else:
+          self.messages.append({"role": "user", "content": empty_nudge})
         continue
       nudges, length_cuts, head = 0, 0, ""
       recovery_msg_added, recovery_base_user = False, None
@@ -1222,6 +1398,22 @@ class Agent:
       if notice:
         turn_notice_sent = True
         self.messages[-1]["content"] += notice
+      if self._pending_images:
+        imgs = list(self._pending_images)
+        self._pending_images.clear()
+        blocks: list[dict[str, Any]] = [
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            }
+            for _, mime, b64 in imgs
+        ]
+        paths = ", ".join(p for p, _, _ in imgs)
+        blocks.append({
+            "type": "text",
+            "text": f"Attached image(s) from read_file: {paths}.",
+        })
+        self.messages.append({"role": "user", "content": blocks})
       if self.prompt_tokens > self.compact_at():
         if await self.compact():
           turn_notice_sent = False
@@ -1240,13 +1432,10 @@ class Agent:
         "summary: what you delivered, where, and the key results."
     )
     if self.messages and self.messages[-1]["role"] == "user":
-      base = self.messages[-1].get("content")
       self.messages[-1] = {
           "role": "user",
-          "content": (
-              f"{base}\n\n{wrap_up}"
-              if isinstance(base, str) and base
-              else wrap_up
+          "content": merge_user_content(
+              self.messages[-1].get("content"), wrap_up
           ),
       }
     else:
@@ -1468,7 +1657,65 @@ class Agent:
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
+        or self.drop_images(error)
     )
+
+  def drop_images(self, error: str) -> bool:
+    """Strips inline image blocks and disables vision reading on 400 errors.
+
+    Args:
+      error: Error message string from a 400 `APIStatusError`.
+
+    Returns:
+      `True` if inline images were present and removed so the request can
+      retry text-only.
+    """
+    has_images = bool(self._pending_images) or any(
+        m.get("role") == "user"
+        and isinstance(m.get("content"), list)
+        and any(
+            isinstance(b, dict) and b.get("type") == "image_url"
+            for b in m["content"]
+        )
+        for m in self.messages
+    )
+    if not has_images or not IMAGE_UNSUPPORTED.search(error):
+      return False
+    self._pending_images.clear()
+    self.vision_disabled = True
+    for i, t in enumerate(self.tools):
+      fn = t.get("function")
+      if isinstance(fn, dict) and fn.get("name") == "read_file":
+        self.tools[i] = {
+            **t,
+            "function": {
+                **fn,
+                "description": "Read a text file from the task container.",
+            },
+        }
+      elif t.get("name") == "read_file":
+        self.tools[i] = {
+            **t,
+            "description": "Read a text file from the task container.",
+        }
+    for m in self.messages:
+      if m.get("role") != "user" or not isinstance(m.get("content"), list):
+        continue
+      if not any(
+          isinstance(b, dict) and b.get("type") == "image_url"
+          for b in m["content"]
+      ):
+        continue
+      texts = [
+          b.get("text", "")
+          for b in m["content"]
+          if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+      ]
+      note = "[image omitted; inspect via python3/bash]"
+      joined = "\n".join(texts)
+      m["content"] = f"{joined}\n{note}" if joined else note
+    self.prompt_tokens = self.estimate_prompt_tokens()
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1612,21 +1859,21 @@ class Agent:
     )
 
   def estimate_prompt_tokens(self) -> int:
-    """Estimates prompt token count at four JSON characters per token.
+    """Estimates prompt token count from text JSON length plus image blocks.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    plus encrypted reasoning whose length does not track its token count, and
+    counts each inline image block at `IMAGE_EST_TOKENS`.
 
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+    chars, imgs = 0, 0
+    for m in self.messages:
+      c, i = message_tokens(m)
+      chars += c
+      imgs += i
+    return chars // 4 + imgs
 
   async def stream(
       self,
@@ -1910,6 +2157,26 @@ class Agent:
       Decoded file contents, or a notice if the file is binary or empty.
     """
     data = await self.session.read_file(self.path(path))
+    mime = detect_image_mime(data)
+    if mime and vision_read_enabled():
+      if self.vision_disabled:
+        return (
+            f"{path} is an image ({mime}, {len(data)} bytes), but image"
+            " viewing is not supported by this endpoint; inspect metadata or"
+            " analyze it with bash (python3/PIL)."
+        )
+      if len(data) > MAX_IMAGE_BYTES:
+        return (
+            f"{path} is an image ({mime}, {len(data)} bytes) exceeding the"
+            f" {MAX_IMAGE_BYTES // 1_000_000} MB inline limit; resize or crop"
+            " it with python3/PIL via bash before reading."
+        )
+      b64 = base64.b64encode(data).decode("ascii")
+      self._pending_images.append((path, mime, b64))
+      return (
+          f"Loaded image {path} ({mime}, {len(data)} bytes); attached in the"
+          " next user message for visual inspection."
+      )
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
@@ -1993,18 +2260,56 @@ class Agent:
       `True` if any tool results were truncated or turns were summarized.
     """
     unread = {id(m) for m in self.unread()}
+    last_asst = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=-1,
+    )
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
+    img_msgs = [
+        (n, m)
+        for n, m in enumerate(self.messages)
+        if m["role"] == "user"
+        and isinstance(m.get("content"), list)
+        and any(
+            isinstance(b, dict) and b.get("type") == "image_url"
+            for b in m["content"]
+        )
+    ]
     # with `force`, the endpoint's own count of the prompt wins when it is
     # larger: the estimate can run low
-    cuts, size = [], max(
+    cuts, img_cuts, size = [], [], max(
         self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
     )
+    for n, m in img_msgs if force else img_msgs[:-KEEP_RECENT_IMAGES]:
+      if force and self.context_window and size <= self.compact_at():
+        break
+      if n > last_asst:
+        continue
+      n_imgs = sum(
+          1
+          for b in m["content"]
+          if isinstance(b, dict) and b.get("type") == "image_url"
+      )
+      texts = [
+          b.get("text", "")
+          for b in m["content"]
+          if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+      ]
+      note = "[... older image removed to save context; read again if needed ...]"
+      joined = "\n".join(texts)
+      m["content"] = f"{joined}\n{note}" if joined else note
+      size -= n_imgs * IMAGE_EST_TOKENS
+      img_cuts.append(n)
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
       if force and self.context_window and size <= self.compact_at():
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
+      if (
+          isinstance(m["content"], str)
+          and len(m["content"]) > 600
+          and id(m) not in unread
+      ):
         size -= (len(m["content"]) - 400) // 4
         m["content"] = (
             m["content"][:400]
@@ -2012,8 +2317,13 @@ class Agent:
             " ...]"
         )
         cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+    if cuts or img_cuts:
+      if cuts:
+        await self.session.log(f"context: cut {len(cuts)} old tool results")
+      if img_cuts:
+        await self.session.log(
+            f"context: stripped {len(img_cuts)} old image messages"
+        )
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
           not force
@@ -2022,16 +2332,26 @@ class Agent:
       ):
         return True
     cut = len(self.messages) - 6
-    # the kept turns must not start with tool results whose call was replaced by
-    # the notes
-    while cut > 3 and self.messages[cut]["role"] == "tool":
+    # the kept turns must start at an assistant turn so summary notes never
+    # collide with an adjacent user turn or orphaned tool results
+    while cut > 2 and self.messages[cut]["role"] != "assistant":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
+      return bool(cuts or img_cuts)
+    summary_prefix = list(self.messages[:cut])
+    summary_prompt = build_summary_prompt()
+    if summary_prefix and summary_prefix[-1]["role"] == "user":
+      summary_prefix[-1] = {
+          "role": "user",
+          "content": merge_user_content(
+              summary_prefix[-1].get("content"), summary_prompt
+          ),
+      }
+    else:
+      summary_prefix.append({"role": "user", "content": summary_prompt})
     try:
       notes = await self.stream(
-          self.messages[:cut]
-          + [{"role": "user", "content": build_summary_prompt()}],
+          summary_prefix,
           "none",
           self.finish_margin,
       )
@@ -2039,19 +2359,19 @@ class Agent:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return bool(cuts or img_cuts)
     await self.report(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
       )
-      return bool(cuts)
+      return bool(cuts or img_cuts)
     text = visible(notes.text)
     if not text:
       await self.session.log(
           "context: the notes came back empty, so the turns are kept"
       )
-      return bool(cuts)
+      return bool(cuts or img_cuts)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     self.messages = (
