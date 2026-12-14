@@ -186,12 +186,12 @@ Target file: `serve.py` (gated via `COT_DISCIPLINE` env var defaulting to `"1"` 
 
 ---
 
-## 6. Session 2 Verified Status (`8bda053`, `$7.4209` Spent)
+## 6. Session 2 Verified Status (`8bda053`, `$8.8205` Spent)
 
 - **Shipped Stage-2-Safe Interventions on `main`:**
   - `5cb9f56`: Intervention 2 (`COT_DISCIPLINE=1` + `MAX_TOTAL_LENGTH_CUTS=8`) — proved 3-way causal improvement on `roof-deck-design`: `CTRL-LR0 (0.000)` / `AB1 (0.000)` -> **`0.2286`** (`valid=1`, `75` rows, `0.96` precision).
   - `2e21625`: Intervention 3 (`CONVERGENCE_GUARD=1` CoT circuit-breaker + `MAX_AGENT_TURNS=120`) — broke CoT re-entry on `data-center-site-model` (`file:no_buildings` -> **`1_schema PASS` 7-building IFC**).
-  - `8bda053`: Intervention 3b (compaction-proof final-5-turn `[URGENT]` countdown + post-compaction re-assertion) — flipped **`wind-diaphragm-shear` (`0.000 -> 0.1492`)** and **`fire-test-validation-memo` (`0.000 -> 0.5769`)**, lifting the 5-task stratified DeepSeek mean from `0.3276` (`3/5` non-zero) to **`0.4728` (`5/5` non-zero)**.
+  - `8bda053`: Intervention 3b (compaction-proof final-5-turn `[URGENT]` countdown + post-compaction re-assertion) — flipped **`wind-diaphragm-shear` (`0.000 -> 0.1492`)** and **`fire-test-validation-memo` (`CTRL-FTVM 0.000 @ 105t/$0.6246` & `P3-FTVM 0.000` -> `AB3b-FTVM 0.5769 @ 59t/$0.2199+$0.02j`)**, automated **`roof-deck-design` (`CTRL-LR0 0.000` -> `AB3b-RDD 0.2667 @ 74t/$0.7750`, 2.6x cheaper than `AB2-RDD`)**, and lifted the 5-task stratified DeepSeek mean from `0.3276` (`3/5` non-zero) to **`0.4728` (`5/5` non-zero)**.
 - **3-Family Cross-Model Generalizability (`8bda053`, `JUDGE_MODEL=deepseek-v4p1-flash`):**
   - `landscape-sheet-revision`: DeepSeek **`0.9481`**, GLM-5.3-Flash **`0.7532`** (`$0.0605`), Qwen4-Max **`0.6623`**.
   - `lv-cable-sizing`: DeepSeek **`0.2509`**, GLM-5.3-Flash `0.0000` (`ERR_NO_SUBMISSION`), Qwen4-Max **`0.2842`**.

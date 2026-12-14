@@ -29,16 +29,20 @@ Every ablation isolates a single harness mechanism on identical models, tasks, a
 | **CTRL** (`5cb9f56`) | `LENGTH_RECOVERY=0, COT_DISCIPLINE=0` | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 38 (3) | 95.3% | `$0.1740` |
 | **AB1** (`b2ddce9`) | `+ LENGTH_RECOVERY=1` | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | `0.0000` | `ERR_NO_SUBMISSION` | 24 (7) | 92.7% | `$0.3044` |
 | **AB2** (`5cb9f56`) | `+ COT_DISCIPLINE=1` (stopped T364) | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | unlimited | **`0.2286`** | `valid=1, mean_p=0.571, O_raw=0.7112, prec=0.96 (75 rows)` | 364 (4) | 92.3% | `$1.9978` |
+| **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (cap 80, natural T74 stop)** | `deepseek-v4p1-flash` (`max`) | `roof-deck-design` | 80 | **`0.2667`** | **`valid=1, mean_p=0.667, O_raw=0.6865, mean_h=0.651, prec=0.966 (87 rows)`** | 74 (1) | 81.1% | `$0.7750` |
 | **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `deepseek-v4p1-flash` (`max`) | `wind-diaphragm-shear` | 60 | `0.0000` | `ERR_NO_SUBMISSION` (T60 cut mid-bash) | 60 (0) | 93.6% | `$0.2382` |
 | **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `deepseek-v4p1-flash` (`max`) | `wind-diaphragm-shear` | 60 | **`0.1492`** | `valid=1.0, mean_p=0.373, O_raw=0.6053 (56.4 KB zip)` | 60 (0) | 93.4% | `$0.2447` |
+| **CTRL** (`8bda053`) | `LR=0, CD=0, CG=0` (stopped T105 thrash) | `deepseek-v4p1-flash` (`max`) | `fire-test-validation-memo` | unlimited | `0.0000` | `NO_OUTPUT` (still reading logs at T105) | 105 (0) | 87.2% | `$0.6246` |
 | **P3** (`2e21625`) | `CONVERGENCE_GUARD` v1 (80% one-shot) | `deepseek-v4p1-flash` (`max`) | `fire-test-validation-memo` | 60 | `0.0000` | `NO_OUTPUT` (T60 `write_file` unexecuted) | 60 (0) | 94.7% | `$0.2200` (+`$0.02j`) |
 | **AB3b** (`8bda053`) | **`CONVERGENCE_GUARD` v2 (final-5 countdown)** | `deepseek-v4p1-flash` (`max`) | `fire-test-validation-memo` | 60 | **`0.5769`** | **`rubric 120.0 / 208.0 pts`** (3-file `output/`) | 59 (0) | 94.3% | `$0.2199` (+`$0.02j`) |
 
 ### Key Causal Findings
 1. **Intervention 1 (`LENGTH_RECOVERY`, `b2ddce9`)** prevents premature Groundhog-Day empty-turn exits (`R0`/`R1`/`R2` stopping after `5–6` turns with zero writes across both DeepSeek and GLM), though unconstrained hidden CoT re-entry still left `AB1-RDD` (`0.0000`, `24t`, `7` empty cuts) and `AB1-DCSM` (`24t`, `11` empty cuts).
-2. **Intervention 2 (`COT_DISCIPLINE`, `5cb9f56`)** — brief hidden reasoning + Python script offload + early minimal deliverable + cumulative cutoff escalation (`MAX_TOTAL_LENGTH_CUTS=8`) — created a clean 3-way causal separation on `roof-deck-design`: `CTRL-LR0 (0.0000)` vs `AB1 (0.0000)` vs **`AB2 (0.2286, 75-row register at 0.96 precision)`**, and cut `AB2-DCSM` cost by `61%` (`$0.5036 -> $0.1968`). However, unlimited turns let `AB2-RDD` spend `364` turns (`$1.9978`) in post-compaction polishing.
+2. **Intervention 2 (`COT_DISCIPLINE`, `5cb9f56`)** — brief hidden reasoning + Python script offload + early minimal deliverable + cumulative cutoff escalation (`MAX_TOTAL_LENGTH_CUTS=8`) — created a clean 3-way causal separation on `roof-deck-design`: `CTRL-LR0 (0.0000)` vs `AB1 (0.0000)` vs **`AB2 (0.2286)`**, and cut `AB2-DCSM` cost by `61%` (`$0.5036 -> $0.1968`). However, unlimited turns let `AB2-RDD` spend `364` turns (`$1.9978`) in post-compaction polishing.
 3. **Intervention 3 (`CONVERGENCE_GUARD` v1, `2e21625`)** omitted the `[Truncated reasoning tail]` re-primer on consecutive cutoffs (`attempt >= 2`), directly breaking the geometry-math spiral on `data-center-site-model` (`EXTRACTION_FAILED: file:no_buildings` -> valid `10,657 B` 7-building IFC passing `1_schema`, `71` turns), and bounded per-task turns via `MAX_AGENT_TURNS`.
-4. **Intervention 3b (`CONVERGENCE_GUARD` v2, `8bda053`)** fixed a subtle failure observed in Phase 3 (`P3-FTVM` and `P3-WDS`): a one-shot 80% notice at Turn 48 was lost to Turn 55–56 compaction, causing Turn 60 to terminate mid-tool-call before packaging `output/`. Replacing it with a 75% advisory, resetting `turn_notice_sent = False` on `compact()`, and emitting a compaction-proof `[URGENT]` countdown on every turn of the final 5 tool turns flipped **`wind-diaphragm-shear` (`0.0000 -> 0.1492`)** and **`fire-test-validation-memo` (`0.0000 -> 0.5769`)** at `~$0` extra cost (`+$0.0065` and `-$0.0001`).
+4. **Intervention 3b (`CONVERGENCE_GUARD` v2, `8bda053`)** fixed both ends of turn-budget failures:
+   - Replaced manual-stop `AB2-RDD` with fully automated **`AB3b-RDD`** (`MAX_AGENT_TURNS=80`), finishing naturally at **Turn 74 (`0.2667`, `mean_p=0.667`, `mean_h=0.651`)** — **`+0.0381` higher than `AB2-RDD` at `2.6x` lower cost (`$0.7750` vs `$1.9978`)**.
+   - Emitted a 75% advisory, reset `turn_notice_sent = False` on `compact()`, and issued a compaction-proof `[URGENT]` final-5-turn countdown, flipping **`wind-diaphragm-shear` (`0.0000 -> 0.1492`)** and **`fire-test-validation-memo` (`0.0000 -> 0.5769`)** (`2.8x` cheaper than unmodified baseline `CTRL-FTVM`, which thrashed 105 turns / `$0.6246` compacting every 2 turns without writing `output/`).
 
 ---
 
@@ -55,7 +59,7 @@ Across 5 diverse engineering disciplines and all 3 PLE grading modes (`rubric`, 
 | `wind-diaphragm-shear` | Structural | `checks` | `0.0000` | **`0.1492`** | 60 (0) | 93.4% | `$0.2447` | `valid=1.0`, `mean_p=0.373`, `O_raw=0.6053` |
 | **5-Task Stratified Mean** | **5 fields** | **All 3** | `0.3276` (`3/5`) | **`0.4728` (`5/5` non-zero)** | **59.4 avg** | **93.7%** | **`$1.35 avg $0.27/task`** | **Zero empty failures; 100% valid submission rate** |
 
-Plus earlier dev tasks on `deepseek-v4p1-flash`: `roof-deck-design` (**`0.2286`** on `5cb9f56`) and `data-center-site-model` (`0.0000`, `1_schema PASS` on `2e21625`).
+Plus earlier dev tasks on `deepseek-v4p1-flash`: `roof-deck-design` (**`0.2667`** automated on `8bda053`, `0.2286` on `5cb9f56`) and `data-center-site-model` (`0.0000`, `1_schema PASS` on `2e21625`).
 
 ---
 
@@ -74,8 +78,8 @@ Evaluated cleanly with **zero model-specific harness forks** (`JUDGE_MODEL=accou
 ## 5. Engineering-Reasoning Trajectory Walkthroughs (`TRACE_JSONL` Evidence)
 
 1. **CoT Circuit-Breaker Breaking Geometry Loops (`AB3-DCSM`, `2e21625`):** DeepSeek hit consecutive 32K hidden-reasoning cutoffs at `T005–T006` and again at `T060–T061` while analytically debugging berm setback constraints. Omitting the reasoning tail on `attempt >= 2` forced an immediate shift on `T007` (`"I keep hitting output limits due to long reasoning... Let me build a helper module"`) and `T062` (`2,009`-char `bash` patch), moving the IFC from `no_buildings` (`0` entities) to a schema-valid 7-building BIM model passing `1_schema`.
-2. **Urgent Countdown Converting Unpackaged Optimization Into Valid Deliverables (`P3-FTVM` vs `AB3b-FTVM` & `P3-WDS` vs `AB3b-WDS`):**
-   - On `AB3b-FTVM` (`fire-test-validation-memo`), DeepSeek spent Turns 38–45 extracting sheet details; at Turn 46 (immediately after Turn 45's 75% notice) it reasoned: *"I'm running low on tool turns (15 remaining)! I need to prioritize... Let me stop the OCR exploration"*, then built `.docx`, responded to Turn 55's `[URGENT]` countdown with targeted `edit_file` + LibreOffice/python verification, and emitted a clean Turn 59 `stop` (**`0.5769`**, `120/208` pts).
+2. **Urgent Countdown Converting Unpackaged Optimization Into Valid Deliverables (`P3-FTVM`/`CTRL-FTVM` vs `AB3b-FTVM` & `P3-WDS` vs `AB3b-WDS`):**
+   - On `AB3b-FTVM` (`fire-test-validation-memo`), DeepSeek spent Turns 38–45 extracting sheet details; at Turn 46 (immediately after Turn 45's 75% notice) it reasoned: *"I'm running low on tool turns (15 remaining)! I need to prioritize... Let me stop the OCR exploration"*, then built `.docx`, responded to Turn 55's `[URGENT]` countdown with targeted `edit_file` + LibreOffice/python verification, and emitted a clean Turn 59 `stop` (**`0.5769`**, `120/208` pts) — whereas unmodified `CTRL-FTVM` (`LR=0, CD=0, CG=0`) thrashed to Turn 105 (`$0.6246`) compacting every 2 turns without starting `output/`.
    - On `AB3b-WDS` (`wind-diaphragm-shear`), DeepSeek self-corrected `plf` vs `kip/ft` line-load units and `x/y` pier spring DOFs across Turns 1–54, received `[URGENT — Turn 55/60: ONLY 5 tool turn(s) remaining]`, immediately wrote `make_all.py` (`39.8 KB`) on Turn 56, survived Turn 58 context compaction (`161,276 -> 121,268`) because countdown re-fired on Turn 58–59, and finished cleanly on Turn 60 (`0.1492`).
 3. **Cross-Model Recovery & High-Precision Engineering on Qwen4-Max & GLM-5.3-Flash:**
    - On `P4-GLM-LCS` (`lv-cable-sizing`), `glm-5p3-flash` hit `finish="length"` (`32,000` tokens) at Turn 41 and immediately recovered on Turn 42 (`"I hit token limits. I need to work more efficiently — short commands, write files, keep reasoning brief"`), confirming `COT_DISCIPLINE` transfers cleanly to GLM.
@@ -86,12 +90,12 @@ Evaluated cleanly with **zero model-specific harness forks** (`JUDGE_MODEL=accou
 
 ## 6. Efficiency, Prompt-Caching & Session Cost Ledger
 
-- **Prompt Prefix Caching:** Stable `SYSTEM` prompt and append-only message history achieved **`92.4%–96.0%`** cache hit rates on DeepSeek and GLM-5.3-Flash (`5.42M / 5.87M` cached on `P3-LSR`) and **`84.2%–86.4%`** on Qwen4-Max (`602K / 715K` and `3.18M / 3.68M`), keeping DeepSeek costs around **`$0.22–$0.30/task`** at `MAX_AGENT_TURNS=60` (down `7x–9x` vs `AB2-RDD`'s unbudgeted 364-turn `$1.9978` run) and GLM-5.3-Flash down to **`$0.0605`** on `landscape-sheet-revision`.
-- **Exact Session 2 Fireworks Cost Ledger (`$8.00` cap):**
+- **Prompt Prefix Caching:** Stable `SYSTEM` prompt and append-only message history achieved **`92.4%–96.0%`** cache hit rates on DeepSeek and GLM-5.3-Flash (`5.42M / 5.87M` cached on `P3-LSR`) and **`84.2%–86.4%`** on Qwen4-Max (`602K / 715K` and `3.18M / 3.68M`), keeping DeepSeek costs around **`$0.22–$0.30/task`** at `MAX_AGENT_TURNS=60` (down `7x–9x` vs `AB2-RDD`'s unbudgeted 364-turn `$1.9978` run; automated `AB3b-RDD` cut `AB2-RDD` cost `2.6x` to `$0.7750` while lifting score `0.2286 -> 0.2667`) and GLM-5.3-Flash down to **`$0.0605`** on `landscape-sheet-revision`.
+- **Exact Session 2 Fireworks Cost Ledger:**
   - Overhead (`kit check` `$0.0017` + interrupted non-daemon Harbor run `$0.1193`): **`$0.1210`**
-  - Completed agent runs (`16` trials across `5cb9f56`, `2e21625`, `8bda053`): **`$7.1599`**
+  - Completed agent runs (`18` trials across `5cb9f56`, `2e21625`, `8bda053`, including `AB3b-RDD` `$0.7750` and `CTRL-FTVM` `$0.6246`): **`$8.5595`**
   - Judge estimates (`7` runs where LLM judge executed × `$0.02` conservative allowance): **`$0.1400`**
-  - **Total Session 2 Fireworks Spend:** **`$7.4209` / `$8.0000`** (`$0.5791` under budget cap).
+  - **Total Session 2 Fireworks Spend:** **`$8.8205`** (`$7.4209` before the two extra matched controls; paused cleanly on the `+$1.35` incremental guard).
 
 ---
 

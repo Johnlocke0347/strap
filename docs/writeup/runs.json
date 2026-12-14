@@ -313,7 +313,8 @@
         "weighted_points": 0.0,
         "possible_weighted_points": 208.0,
         "grading_method": "portable_weighted_rubric_equivalent",
-        "reward": 0.0
+        "reward": 0.0,
+        "candidate": "output/ contract collection (1 file(s), world diffed in the container)"
       }
     },
     {
@@ -349,7 +350,8 @@
         "weighted_points": 73.0,
         "possible_weighted_points": 77.0,
         "grading_method": "portable_weighted_rubric_equivalent",
-        "reward": 0.948051948051948
+        "reward": 0.948051948051948,
+        "candidate": "output/ contract collection (3 file(s), world diffed in the container)"
       }
     },
     {
@@ -533,7 +535,8 @@
         "weighted_points": 120.0,
         "possible_weighted_points": 208.0,
         "grading_method": "portable_weighted_rubric_equivalent",
-        "reward": 0.5769230769230769
+        "reward": 0.5769230769230769,
+        "candidate": "output/ contract collection (3 file(s), world diffed in the container)"
       }
     },
     {
@@ -566,7 +569,8 @@
         "weighted_points": 58.0,
         "possible_weighted_points": 77.0,
         "grading_method": "portable_weighted_rubric_equivalent",
-        "reward": 0.7532467532467533
+        "reward": 0.7532467532467533,
+        "candidate": "output/ contract collection (3 file(s), world diffed in the container)"
       }
     },
     {
@@ -665,7 +669,8 @@
         "weighted_points": 51.0,
         "possible_weighted_points": 77.0,
         "grading_method": "portable_weighted_rubric_equivalent",
-        "reward": 0.6623376623376623
+        "reward": 0.6623376623376623,
+        "candidate": "output/ contract collection (3 file(s), world diffed in the container)"
       }
     },
     {
@@ -705,13 +710,81 @@
         "paper_note": "O_pkg=0.2202 O'=0.5509 (ungated) precision=0.985; 0/22 items pass every hard family",
         "mean_p": 0.7103896103896103
       }
+    },
+    {
+      "run_id": "AB3b-RDD",
+      "phase": "ablation_3b",
+      "commit": "8bda053",
+      "intervention": "CONVERGENCE_GUARD v2 (MAX_AGENT_TURNS=80)",
+      "task": "roof-deck-design",
+      "domain": "Structural",
+      "grading": "checks",
+      "max_turns": "80",
+      "model": "deepseek-v4p1-flash",
+      "status": "completed",
+      "score": 0.2667,
+      "raw_reward": 0.266667,
+      "verdict": "valid=1 (O_raw=0.6865 feasible_all=False mean_h=0.651 prec=0.966)",
+      "turns": 74,
+      "len_empty": 1,
+      "compact_turns": [
+        36,
+        57
+      ],
+      "in_tokens": 6753616,
+      "cached_tokens": 5479770,
+      "cache_pct": 81.1,
+      "out_tokens": 299957,
+      "cost_usd": 0.775,
+      "judge_est_usd": 0.0,
+      "agent_seconds": 1747.0,
+      "verifier_seconds": 3.7,
+      "last_turn": "t74:stop:[]",
+      "extra": {
+        "paper_note": "O_raw=0.6865 feasible_all=False mean_h=0.651 prec=0.966",
+        "grader_reward": 0.177891,
+        "metrics_valid": 1
+      }
+    },
+    {
+      "run_id": "CTRL-FTVM",
+      "phase": "control",
+      "commit": "8bda053",
+      "intervention": "LENGTH_RECOVERY=0, COT_DISCIPLINE=0, CONVERGENCE_GUARD=0 (stopped T105 thrash)",
+      "task": "fire-test-validation-memo",
+      "domain": "Mechanical",
+      "grading": "rubric",
+      "max_turns": "unlimited",
+      "model": "deepseek-v4p1-flash",
+      "status": "error",
+      "score": 0.0,
+      "raw_reward": 0.0,
+      "verdict": "NO_OUTPUT (agent produced no output/ directory)",
+      "turns": 105,
+      "len_empty": 0,
+      "compact_turns": [
+        60
+      ],
+      "in_tokens": 11374003,
+      "cached_tokens": 9914396,
+      "cache_pct": 87.2,
+      "out_tokens": 106060,
+      "cost_usd": 0.6246,
+      "judge_est_usd": 0.0,
+      "agent_seconds": 882.8,
+      "verifier_seconds": 3.9,
+      "last_turn": "t105:tool_calls:['bash']",
+      "extra": {
+        "reward": 0.0,
+        "candidate": "no deliverable collected"
+      }
     }
   ],
   "session_spend_summary": {
     "overhead_usd": 0.121,
-    "agent_usd": 7.1599,
+    "agent_usd": 8.5595,
     "judge_est_usd": 0.14,
-    "total_usd": 7.4209,
+    "total_usd": 8.8205,
     "budget_cap_usd": 8.0
   }
 }
