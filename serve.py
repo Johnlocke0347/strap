@@ -26,8 +26,8 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models),
 `LENGTH_RECOVERY` (default `1`), `COT_DISCIPLINE` (default `1`),
 `CONVERGENCE_GUARD` (default `1`), `VISION_READ` (default `1`),
-`EXIT_AUDIT` (default `1`), `EXIT_INVENTORY` (default `1`), and
-`MAX_AGENT_TURNS` (default `120`).
+`EXIT_AUDIT` (default `1`), `EXIT_INVENTORY` (default `1`), `VERIFY_LOOP` (default
+`0`), `SUBMIT_SMOKE` (default `1`), and `MAX_AGENT_TURNS` (default `120`).
 """
 
 from __future__ import annotations
@@ -280,6 +280,7 @@ EXIT_INVENTORY_SCRIPT = """
 import ast, csv, json, logging, os, sys, zipfile
 wd = sys.argv[1]
 t0 = int(sys.argv[2])
+skip_helpers = len(sys.argv) > 3 and sys.argv[3] == "1"
 roots = [wd]
 parent_out = os.path.join(os.path.dirname(wd.rstrip("/")), "output")
 if parent_out and parent_out not in roots and os.path.isdir(parent_out):
@@ -303,6 +304,8 @@ for root in roots:
     in_out = bool(parts & out_dirs)
     for fn in fns:
       if fn.startswith("."):
+        continue
+      if skip_helpers and fn.lower() in {"verify.py", "requirements.json"}:
         continue
       fp = os.path.join(dp, fn)
       if fp in seen:
@@ -394,6 +397,488 @@ def exit_audit_enabled() -> bool:
 def exit_inventory_enabled() -> bool:
   """Returns whether pre-exit deterministic deliverable inventory is enabled."""
   return os.environ.get("EXIT_INVENTORY", "1") != "0"
+
+
+VERIFY_LOOP_MAX_REPAIRS = 2
+VERIFY_LOOP_TIMEOUT_SEC = 50
+VERIFY_LOOP_MAX_CHARS = 2000
+SUBMIT_SMOKE_TIMEOUT_SEC = 65
+SUBMIT_SMOKE_MAX_REPAIRS = 2
+SUBMIT_SMOKE_MAX_CHARS = 1800
+
+VERIFY_LOOP_PROMPT = (
+    "[Verification Loop] Before finalizing, perform structured"
+    " verification using two helper files in a working directory (NOT inside"
+    " output/ or submission/):\n"
+    "1. Write `requirements.json`: a JSON list of `{id, text, how_to_check}`"
+    " extracting every explicit requirement, numeric bound/target, code/standard"
+    " citation, and output format/path constraint from the prompt/Task.md.\n"
+    "2. Write `verify.py`: a standalone script that loads the actual"
+    " deliverable file(s) from disk and recomputes every quantitative result"
+    " from raw inputs or via an independent/alternative calculation method"
+    " (never importing or duplicating your build script's code path), compares"
+    " against the deliverable within explicit tolerance, checks units, and"
+    " prints `PASS` or `FAIL` per requirement (exit non-zero if any FAIL).\n"
+    "3. Run `python3 verify.py` and fix any FAIL before answering."
+)
+
+VERIFY_LOOP_RUN_SCRIPT = r"""
+import csv, io, json, os, re, shutil, subprocess, sys, zipfile
+
+wd = sys.argv[1]
+t0 = int(sys.argv[2])
+roots = [wd]
+parent_out = os.path.join(os.path.dirname(wd.rstrip("/")), "output")
+if parent_out and parent_out not in roots and os.path.isdir(parent_out):
+  roots.append(parent_out)
+if wd != "/app/files" and os.path.isdir("/app/output") and "/app/output" not in roots:
+  roots.append("/app/output")
+
+skip_dirs = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
+out_dirs = {"output", "outputs", "submission", "deliverables"}
+req_files, ver_files = [], []
+out_delivs, wd_delivs, zip_files = [], [], []
+seen = set()
+
+for root in roots:
+  if not os.path.isdir(root):
+    continue
+  base_d = root.rstrip("/").count("/")
+  for dp, dns, fns in os.walk(root):
+    dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
+    if dp.rstrip("/").count("/") - base_d >= 4:
+      dns[:] = []
+    parts = set(p.lower() for p in dp.split("/") if p)
+    in_out = bool(parts & out_dirs)
+    for fn in fns:
+      if fn.startswith("."):
+        continue
+      fp = os.path.join(dp, fn)
+      if fp in seen:
+        continue
+      seen.add(fp)
+      try:
+        st = os.stat(fp)
+      except OSError:
+        continue
+      if st.st_mtime < t0 - 2:
+        continue
+      low = fn.lower()
+      if low == "requirements.json":
+        req_files.append((st.st_mtime, fp))
+      elif low == "verify.py":
+        ver_files.append((st.st_mtime, fp))
+      elif st.st_size > 0:
+        ext = os.path.splitext(low)[1]
+        if in_out and ext == ".zip":
+          zip_files.append((st.st_mtime, fp))
+        elif in_out and ext in (".md", ".txt", ".csv", ".json", ".docx", ".pdf"):
+          out_delivs.append((st.st_mtime, fp))
+        elif not in_out and not low.endswith(".py") and ext in (".md", ".txt", ".csv", ".json", ".docx", ".pdf"):
+          wd_delivs.append((st.st_mtime, fp))
+
+req_files.sort(reverse=True)
+ver_files.sort(reverse=True)
+out_delivs.sort(reverse=True)
+wd_delivs.sort(reverse=True)
+zip_files.sort(reverse=True)
+
+req_ok, req_count, req_err = False, 0, "requirements.json not found"
+if req_files:
+  rp = req_files[0][1]
+  try:
+    data = json.load(open(rp, encoding="utf-8", errors="replace"))
+    if isinstance(data, dict):
+      for k in ("requirements", "items", "checks"):
+        if isinstance(data.get(k), list):
+          data = data[k]
+          break
+    if isinstance(data, list) and data:
+      good = [
+          x for x in data
+          if isinstance(x, dict)
+          and x.get("id")
+          and x.get("text")
+          and (x.get("how_to_check") or x.get("how-to-check"))
+      ]
+      req_count = len(good)
+      req_ok = req_count > 0 and req_count == len(data)
+      req_err = "" if req_ok else f"invalid schema ({req_count}/{len(data)} valid items in {rp})"
+    else:
+      req_err = f"empty or non-list JSON in {rp}"
+  except Exception as exc:
+    req_err = f"JSON error in {rp}: {exc}"
+
+verify_found = bool(ver_files)
+verify_path = ver_files[0][1] if ver_files else ""
+exit_code, pass_count, fail_count, out_tail = 1, 0, 0, ""
+if verify_found:
+  try:
+    proc = subprocess.run(
+        [sys.executable, verify_path],
+        cwd=os.path.dirname(verify_path) or wd,
+        capture_output=True,
+        text=True,
+        timeout=35,
+    )
+    exit_code = proc.returncode
+    comb = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    for ln in comb.splitlines():
+      s = ln.strip()
+      if not s:
+        continue
+      has_fail = bool(re.search(r"\bFAIL\b", s)) and not bool(re.search(r"\b0\s+fail", s, re.I))
+      has_pass = bool(re.search(r"\bPASS\b", s)) and not has_fail
+      if has_fail:
+        fail_count += 1
+      elif has_pass:
+        pass_count += 1
+    out_tail = comb.strip()[-900:]
+  except subprocess.TimeoutExpired:
+    exit_code = 124
+    out_tail = f"verify.py timed out after 35s ({verify_path})"
+  except Exception as exc:
+    exit_code = 1
+    out_tail = f"verify.py exec failed: {exc}"
+
+UNIT_RE = re.compile(
+    r"\b(?:mm|cm|m|km|ft|in|yd|kip|kips|kN|MN|N|lb|lbs|psf|plf|klf|psi|ksi|MPa|kPa|Pa"
+    r"|GPM|CFM|L/s|m3/s|kW|MW|GW|W|VA|kVA|MVA|kV|V|mV|A|mA|Hz|degC|degF|deg|rad|K"
+    r"|min|hr|hrs|sec|s|USD|AWG|kcmil|MCM|ohm|BTU|ton|sf|m2|m3|kg|pcf|gal|mg/L|ppm|dB|RPM)\b"
+    r"|%|°[CF]|\$|K[·*]m/W"
+)
+SI_ONLY = re.compile(r"\b(?:mm|kN|MPa|kPa|L/s)\b")
+IMP_ONLY = re.compile(r"\b(?:psi|ksi|kip|kips|psf|plf|GPM|CFM|degF)\b|°F")
+DIMLESS_RE = re.compile(
+    r"\b(?:ratio|dcr|util(?:ization)?|factor|fos|fs|sf|pf|power\s+factor"
+    r"|eff(?:iciency)?|cop|pue|wue|count|qty|rows|cols|items|poles|sets"
+    r"|rev(?:ision)?|version|section|clause|table|figure|asce|aisc|aci"
+    r"|nec|nfpa|ashrae|ieee|ibc|sds|sd1|cd|omega|ie|phi|gamma|mu|eta"
+    r"|alpha|beta|index|tier|class|grade|category|zone|level|score|pass"
+    r"|fail|pct|percent)\b",
+    re.I,
+)
+NUM_EQ = re.compile(r"(?:=|:)\s*[-+]?\d[\d,]*(?:\.\d+)?\b")
+
+inspect_items = []
+for _, fp in out_delivs[:10]:
+  inspect_items.append((os.path.basename(fp), os.path.splitext(fp)[1].lower(), fp, None))
+for _, zp in zip_files[:2]:
+  try:
+    with zipfile.ZipFile(zp) as zf:
+      for zi in zf.infolist():
+        if zi.is_dir() or zi.file_size <= 0:
+          continue
+        bn = os.path.basename(zi.filename)
+        if not bn or bn.startswith(".") or "__MACOSX" in zi.filename:
+          continue
+        if bn.lower() in {"verify.py", "requirements.json"}:
+          continue
+        ext = os.path.splitext(bn.lower())[1]
+        if ext in (".md", ".txt", ".csv", ".json", ".docx"):
+          inspect_items.append((f"{os.path.basename(zp)}:{zi.filename}", ext, zp, zi.filename))
+        if len(inspect_items) >= 12:
+          break
+  except Exception:
+    continue
+if not inspect_items:
+  for _, fp in wd_delivs[:10]:
+    inspect_items.append((os.path.basename(fp), os.path.splitext(fp)[1].lower(), fp, None))
+
+units_issues = []
+for name, ext, fp, zmem in inspect_items[:12]:
+  if len(units_issues) >= 8:
+    break
+  try:
+    raw_bytes = None
+    if zmem is not None:
+      with zipfile.ZipFile(fp) as zf:
+        raw_bytes = zf.read(zmem)[:120000]
+    if ext == ".csv":
+      if raw_bytes is not None:
+        rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8", "replace"))))
+      else:
+        with open(fp, newline="", errors="replace") as f:
+          rows = list(csv.reader(f))
+      if rows:
+        hdr = [c.strip().lower() for c in rows[0]]
+        ucols = [i for i, h in enumerate(hdr) if "unit" in h]
+        if ucols:
+          miss_rows = []
+          for ridx, row in enumerate(rows[1:200], 2):
+            has_num = any(re.search(r"\d", row[j]) for j in range(len(row)) if j not in ucols)
+            if has_num and any(j >= len(row) or not row[j].strip() for j in ucols):
+              miss_rows.append(str(ridx))
+          if miss_rows:
+            units_issues.append(f"{name}: missing unit cell in CSV row(s) {','.join(miss_rows[:4])}")
+      continue
+    text = ""
+    if ext in (".md", ".txt", ".json"):
+      if raw_bytes is not None:
+        text = raw_bytes.decode("utf-8", "replace")
+      else:
+        with open(fp, encoding="utf-8", errors="replace") as f:
+          text = f.read(120000)
+    elif ext == ".docx":
+      zsrc = io.BytesIO(raw_bytes) if raw_bytes is not None else fp
+      with zipfile.ZipFile(zsrc) as zf:
+        if "word/document.xml" in zf.namelist():
+          xml = zf.read("word/document.xml").decode("utf-8", "replace")
+          text = re.sub(r"<[^>]+>", " ", xml)[:120000]
+    elif ext == ".pdf" and zmem is None and shutil.which("pdftotext"):
+      p = subprocess.run(["pdftotext", "-layout", fp, "-"], capture_output=True, text=True, timeout=5)
+      if p.returncode == 0:
+        text = (p.stdout or "")[:120000]
+    if not text:
+      continue
+    if ext != ".json":
+      bad_lines = 0
+      for lno, ln in enumerate(text.splitlines()[:400], 1):
+        if len(ln) > 160:
+          continue
+        m = NUM_EQ.search(ln)
+        if m and not UNIT_RE.search(ln) and not DIMLESS_RE.search(ln):
+          raw_n = re.search(r"[-+]?\d[\d,]*(?:\.\d+)?", m.group(0)).group(0).replace(",", "")
+          val = abs(float(raw_n))
+          is_year = "." not in raw_n and 1900 <= val <= 2100
+          if (("." in raw_n and val >= 0.01) or (val >= 10 and not is_year)) and "http" not in ln.lower():
+            bad_lines += 1
+            if bad_lines <= 2 and len(units_issues) < 8:
+              units_issues.append(f"{name}:{lno}: numeric summary lacks unit -> {ln.strip()[:70]}")
+    has_si = bool(SI_ONLY.search(text))
+    has_imp = bool(IMP_ONLY.search(text))
+    if has_si and has_imp and not re.search(r"\bconvert(?:ed|sion)?\b|=", text, re.I):
+      if len(units_issues) < 8:
+        units_issues.append(f"{name}: mixes SI and Imperial unit tokens without explicit conversion")
+  except Exception:
+    continue
+
+hard_units = any("missing unit cell" in u for u in units_issues)
+if not req_ok or not verify_found:
+  status = "missing"
+elif exit_code != 0 or fail_count > 0 or (pass_count == 0 and fail_count == 0) or hard_units:
+  status = "fail"
+else:
+  status = "pass"
+
+print(json.dumps({
+    "status": status,
+    "req_ok": req_ok,
+    "req_count": req_count,
+    "req_err": req_err,
+    "verify_found": verify_found,
+    "verify_path": verify_path,
+    "exit_code": exit_code,
+    "pass_count": pass_count,
+    "fail_count": fail_count,
+    "output_tail": out_tail,
+    "units_issues": units_issues,
+}))
+""".strip()
+
+SUBMIT_SMOKE_CHECK_SCRIPT = r"""
+import json, os, sys
+wd = sys.argv[1]
+t0 = int(sys.argv[2])
+roots = [wd]
+parent_out = os.path.join(os.path.dirname(wd.rstrip("/")), "output")
+if parent_out and parent_out not in roots and os.path.isdir(parent_out):
+  roots.append(parent_out)
+if wd != "/app/files" and os.path.isdir("/app/output") and "/app/output" not in roots:
+  roots.append("/app/output")
+skip_dirs = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
+out_dirs = {"output", "outputs", "submission", "deliverables"}
+files = []
+seen = set()
+for root in roots:
+  if not os.path.isdir(root):
+    continue
+  base_d = root.rstrip("/").count("/")
+  for dp, dns, fns in os.walk(root):
+    dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
+    if dp.rstrip("/").count("/") - base_d >= 4:
+      dns[:] = []
+    parts = set(p.lower() for p in dp.split("/") if p)
+    if not (parts & out_dirs or dp.rstrip("/") == "/app/output"):
+      continue
+    for fn in fns:
+      if fn.startswith(".") or fn.lower() in {"verify.py", "requirements.json"}:
+        continue
+      fp = os.path.join(dp, fn)
+      if fp in seen:
+        continue
+      seen.add(fp)
+      try:
+        st = os.stat(fp)
+      except OSError:
+        continue
+      if st.st_size > 0 and st.st_mtime >= t0 - 2:
+        files.append((fp, st.st_size))
+print(json.dumps({"has_output": bool(files), "files": files[:10]}))
+""".strip()
+
+SUBMIT_SMOKE_RUN_SCRIPT = r"""
+import ast, json, logging, os, shutil, subprocess, sys, zipfile
+
+wd = sys.argv[1]
+t0 = int(sys.argv[2])
+roots = [wd]
+parent_out = os.path.join(os.path.dirname(wd.rstrip("/")), "output")
+if parent_out and parent_out not in roots and os.path.isdir(parent_out):
+  roots.append(parent_out)
+if wd != "/app/files" and os.path.isdir("/app/output") and "/app/output" not in roots:
+  roots.append("/app/output")
+skip_dirs = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
+out_dirs = {"output", "outputs", "submission", "deliverables"}
+
+candidates = []
+zips = []
+has_non_py_deliv = False
+seen = set()
+for root in roots:
+  if not os.path.isdir(root):
+    continue
+  base_d = root.rstrip("/").count("/")
+  for dp, dns, fns in os.walk(root):
+    dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".")]
+    if dp.rstrip("/").count("/") - base_d >= 4:
+      dns[:] = []
+    parts = set(p.lower() for p in dp.split("/") if p)
+    if not (parts & out_dirs or dp.rstrip("/") == "/app/output"):
+      continue
+    for fn in fns:
+      if fn.startswith(".") or fn.lower() in {"verify.py", "requirements.json"}:
+        continue
+      fp = os.path.join(dp, fn)
+      if fp in seen:
+        continue
+      seen.add(fp)
+      try:
+        st = os.stat(fp)
+      except OSError:
+        continue
+      if st.st_size <= 0 or st.st_mtime < t0 - 2:
+        continue
+      low = fn.lower()
+      ext = os.path.splitext(low)[1]
+      if ext in (".zip", ".pdf", ".docx", ".xlsx", ".csv", ".ifc", ".dxf"):
+        has_non_py_deliv = True
+      if low == "solution.py":
+        candidates.append((0, st.st_mtime, fp, dp))
+      elif low.endswith(".py") and not low.startswith("test_"):
+        candidates.append((1, st.st_mtime, fp, dp))
+      elif low.endswith(".zip"):
+        zips.append((st.st_mtime, fp, dp))
+      elif os.access(fp, os.X_OK) and ext not in (".pdf", ".docx", ".xlsx", ".csv", ".json", ".md", ".txt", ".png", ".ifc"):
+        candidates.append((2, st.st_mtime, fp, dp))
+
+if has_non_py_deliv:
+  candidates = [c for c in candidates if c[0] == 0]
+
+tmp_out = "/tmp/_strap_smoke_out"
+tmp_zip = "/tmp/_strap_smoke_zip"
+shutil.rmtree(tmp_out, ignore_errors=True)
+shutil.rmtree(tmp_zip, ignore_errors=True)
+
+try:
+  target = ""
+  run_cwd = wd
+  is_py = False
+  if candidates:
+    candidates.sort(key=lambda x: (x[0], -x[1]))
+    _, _, target, dp = candidates[0]
+    is_py = target.lower().endswith(".py")
+    run_cwd = os.path.dirname(dp) if os.path.basename(dp).lower() in out_dirs else dp
+  elif zips:
+    zips.sort(reverse=True)
+    _, zp, dp = zips[0]
+    with zipfile.ZipFile(zp) as zf:
+      sols = [n for n in zf.namelist() if os.path.basename(n).lower() == "solution.py"]
+      if sols:
+        os.makedirs(tmp_zip, exist_ok=True)
+        zf.extractall(tmp_zip)
+        target = os.path.join(tmp_zip, sols[0])
+        is_py = True
+        run_cwd = tmp_zip
+
+  if not target:
+    print(json.dumps({"status": "none", "target": "", "exit_code": 0, "detail": ""}))
+    raise SystemExit(0)
+
+  src = ""
+  if is_py:
+    src = open(target, encoding="utf-8", errors="replace").read()
+    try:
+      ast.parse(src)
+    except SyntaxError as exc:
+      print(json.dumps({"status": "fail", "target": target, "exit_code": 1, "detail": f"SyntaxError line {exc.lineno}: {exc.msg}"}))
+      raise SystemExit(0)
+
+  os.makedirs(tmp_out, exist_ok=True)
+  smoke_file = os.path.join(tmp_out, "smoke.out")
+  needs_arg = ("sys.argv" in src and "argparse" not in src)
+  def invoke(with_arg):
+    cmd = ([sys.executable, target] if is_py else [target]) + ([smoke_file] if with_arg else [])
+    return subprocess.run(cmd, cwd=run_cwd, capture_output=True, text=True, timeout=48)
+
+  proc = invoke(needs_arg)
+  if proc.returncode != 0:
+    msg = (proc.stderr or "") + (proc.stdout or "")
+    if "IndexError" in msg or "usage:" in msg.lower():
+      proc = invoke(not needs_arg)
+
+  comb = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+  if proc.returncode != 0:
+    print(json.dumps({"status": "fail", "target": target, "exit_code": proc.returncode, "detail": comb[-1000:]}))
+    raise SystemExit(0)
+
+  if os.path.isfile(smoke_file) and os.path.getsize(smoke_file) > 0:
+    hd = open(smoke_file, "rb").read(32)
+    if hd.startswith(b"ISO-10303-21;"):
+      try:
+        import ifcopenshell, ifcopenshell.validate
+        class _Cap(logging.Handler):
+          def __init__(self):
+            super().__init__()
+            self.errs = []
+          def emit(self, rec):
+            self.errs.append(self.format(rec).replace("\n", " ")[:120])
+        lg = logging.getLogger("ifc_smoke")
+        lg.handlers = []
+        lg.propagate = False
+        lg.setLevel(logging.ERROR)
+        h = _Cap()
+        lg.addHandler(h)
+        m = ifcopenshell.open(smoke_file)
+        try:
+          ifcopenshell.validate.validate(m, lg, express_rules=True)
+        except TypeError:
+          ifcopenshell.validate.validate(m, lg)
+        if h.errs:
+          print(json.dumps({"status": "fail", "target": target, "exit_code": 1, "detail": f"IFC validate {len(h.errs)} error(s): " + "; ".join(h.errs[:3])}))
+          raise SystemExit(0)
+      except ImportError:
+        pass
+
+  print(json.dumps({"status": "pass", "target": target, "exit_code": 0, "detail": f"executed cleanly (exit 0)"}))
+except subprocess.TimeoutExpired:
+  print(json.dumps({"status": "fail", "target": target, "exit_code": 124, "detail": "executable smoke timed out after 48s"}))
+except Exception as exc:
+  print(json.dumps({"status": "fail", "target": target, "exit_code": 1, "detail": f"smoke error: {exc}"}))
+finally:
+  shutil.rmtree(tmp_out, ignore_errors=True)
+  shutil.rmtree(tmp_zip, ignore_errors=True)
+""".strip()
+
+
+def verify_loop_enabled() -> bool:
+  """Returns whether VERIFY_LOOP=1 structured self-verification is enabled."""
+  return os.environ.get("VERIFY_LOOP", "0").strip() == "1"
+
+
+def submit_smoke_enabled() -> bool:
+  """Returns whether early-stub nudges and executable smoke checks are on."""
+  return os.environ.get("SUBMIT_SMOKE", "1").strip() != "0"
 
 
 def detect_image_mime(data: bytes) -> str | None:
@@ -1358,6 +1843,8 @@ class Agent:
     recovery_msg_added, recovery_base_user = False, None
     turn_limit, turn_notice_sent = max_agent_turns(), False
     urgent_inventory_sent, exit_audit_done = False, False
+    verify_prompt_sent, verify_repairs, verify_mid_checked = False, 0, False
+    early_stub_nudges, smoke_repairs = 0, 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -1457,8 +1944,96 @@ class Agent:
         left_now = self.session.time_left()
         if (
             visible(reply.text)
+            and submit_smoke_enabled()
+            and smoke_repairs < SUBMIT_SMOKE_MAX_REPAIRS
+            and rem_turns >= 2
+            and (left_now is None or left_now >= self.finish_margin + 20)
+        ):
+          smoke_status, smoke_msg = await self.run_submit_smoke(start_epoch)
+          if smoke_status == "fail":
+            smoke_repairs += 1
+            nudges, length_cuts, head = 0, 0, ""
+            recovery_msg_added, recovery_base_user = False, None
+            await self.session.log(
+                f"submit_smoke: pre-exit FAIL round"
+                f" {smoke_repairs}/{SUBMIT_SMOKE_MAX_REPAIRS}"
+            )
+            smoke_prompt = (
+                f"[SUBMIT_SMOKE REPAIR {smoke_repairs}/{SUBMIT_SMOKE_MAX_REPAIRS}]\n"
+                f"{smoke_msg}\nFix this execution/validation failure now and"
+                " re-run your script cleanly before finishing."
+            )
+            if self.messages and self.messages[-1]["role"] == "user":
+              self.messages[-1] = {
+                  "role": "user",
+                  "content": merge_user_content(
+                      self.messages[-1].get("content"), smoke_prompt
+                  ),
+              }
+            else:
+              self.messages.append({"role": "user", "content": smoke_prompt})
+            continue
+        if (
+            visible(reply.text)
+            and verify_loop_enabled()
+            and rem_turns >= 2
+            and (left_now is None or left_now >= self.finish_margin + 20)
+        ):
+          if not verify_prompt_sent:
+            verify_prompt_sent = True
+            nudges, length_cuts, head = 0, 0, ""
+            recovery_msg_added, recovery_base_user = False, None
+            await self.session.log(
+                f"verify_loop: pre-exit prompt at turn {turn_idx}/{turn_limit}"
+            )
+            inv = await self.collect_deliverable_inventory(start_epoch)
+            vl_prompt = (
+                f"{VERIFY_LOOP_PROMPT}\n\n{inv}" if inv else VERIFY_LOOP_PROMPT
+            )
+            if self.messages and self.messages[-1]["role"] == "user":
+              self.messages[-1] = {
+                  "role": "user",
+                  "content": merge_user_content(
+                      self.messages[-1].get("content"), vl_prompt
+                  ),
+              }
+            else:
+              self.messages.append({"role": "user", "content": vl_prompt})
+            continue
+          if verify_repairs < VERIFY_LOOP_MAX_REPAIRS:
+            v_status, v_msg = await self.run_verify_loop_check(start_epoch)
+            if v_status in ("fail", "missing"):
+              verify_repairs += 1
+              nudges, length_cuts, head = 0, 0, ""
+              recovery_msg_added, recovery_base_user = False, None
+              await self.session.log(
+                  f"verify_loop: pre-exit repair round"
+                  f" {verify_repairs}/{VERIFY_LOOP_MAX_REPAIRS} ({v_status})"
+              )
+              repair_prompt = (
+                  f"[VERIFY_LOOP REPAIR {verify_repairs}/{VERIFY_LOOP_MAX_REPAIRS}]\n"
+                  f"{v_msg}\nFix every FAIL, missing requirement/verify script,"
+                  " or missing unit in your deliverable(s), re-run verify.py,"
+                  " then answer when done."
+              )
+              if self.messages and self.messages[-1]["role"] == "user":
+                self.messages[-1] = {
+                    "role": "user",
+                    "content": merge_user_content(
+                        self.messages[-1].get("content"), repair_prompt
+                    ),
+                }
+              else:
+                self.messages.append({"role": "user", "content": repair_prompt})
+              continue
+            await self.session.log(
+                f"verify_loop: pre-exit {v_status} at turn {turn_idx}/{turn_limit}"
+            )
+        if (
+            visible(reply.text)
             and exit_audit_enabled()
             and not exit_audit_done
+            and not (verify_loop_enabled() and verify_prompt_sent)
             and rem_turns >= 2
             and (left_now is None or left_now >= self.finish_margin + 15)
         ):
@@ -1532,6 +2107,87 @@ class Agent:
           inv = await self.collect_deliverable_inventory(start_epoch)
           if inv:
             self.messages[-1]["content"] += f"\n{inv}"
+      if submit_smoke_enabled() and turn_limit > 0 and (
+          (early_stub_nudges == 0 and turn_idx >= max(1, int(turn_limit * 0.55)))
+          or (
+              early_stub_nudges == 1
+              and turn_idx >= max(1, int(turn_limit * 0.72))
+          )
+      ):
+        has_out = await self.check_output_presence(start_epoch)
+        if has_out is False:
+          early_stub_nudges += 1
+          await self.session.log(
+              f"submit_smoke: empty output dir at turn {turn_idx}/{turn_limit}"
+              f" (nudge {early_stub_nudges})"
+          )
+          self.messages[-1]["content"] += (
+              f"\n[Early deliverable check — Turn {turn_idx}/{turn_limit}] No"
+              " non-empty created or updated deliverable exists in the target"
+              " output directory yet. Immediately write a minimal,"
+              " structurally valid baseline deliverable at the exact target"
+              " path using your partial findings so far, then refine and"
+              " verify it."
+          )
+      if (
+          verify_loop_enabled()
+          and not verify_prompt_sent
+          and turn_limit > 0
+          and turn_idx >= max(1, int(turn_limit * 0.70))
+      ):
+        verify_prompt_sent = True
+        await self.session.log(
+            f"verify_loop: 70% prompt at turn {turn_idx}/{turn_limit}"
+        )
+        self.messages[-1]["content"] += f"\n{VERIFY_LOOP_PROMPT}"
+      if (
+          verify_loop_enabled()
+          and verify_prompt_sent
+          and not verify_mid_checked
+          and verify_repairs < VERIFY_LOOP_MAX_REPAIRS
+          and turn_limit > 0
+          and turn_idx >= max(1, int(turn_limit * 0.84))
+      ):
+        verify_mid_checked = True
+        v_status, v_msg = await self.run_verify_loop_check(start_epoch)
+        if v_status in ("fail", "missing"):
+          verify_repairs += 1
+          await self.session.log(
+              f"verify_loop: mid-run repair {verify_repairs}/{VERIFY_LOOP_MAX_REPAIRS}"
+              f" ({v_status})"
+          )
+          self.messages[-1]["content"] += (
+              f"\n[VERIFY_LOOP REPAIR {verify_repairs}/{VERIFY_LOOP_MAX_REPAIRS}]\n"
+              f"{v_msg}\nFix every FAIL, missing helper, or missing unit"
+              " immediately and re-run verify.py."
+          )
+        elif v_status == "pass":
+          await self.session.log(
+              f"verify_loop: mid-run pass at turn {turn_idx}/{turn_limit}"
+          )
+          if "Units sanity issues:" in v_msg:
+            self.messages[-1]["content"] += f"\n[VERIFY_LOOP units note]\n{v_msg}"
+      if (
+          submit_smoke_enabled()
+          and smoke_repairs < SUBMIT_SMOKE_MAX_REPAIRS
+          and turn_limit > 0
+          and turn_idx in {
+              max(1, int(turn_limit * 0.82)),
+              max(1, turn_limit - 5),
+              max(1, turn_limit - 2),
+          }
+      ):
+        smoke_status, smoke_msg = await self.run_submit_smoke(start_epoch)
+        if smoke_status == "fail":
+          smoke_repairs += 1
+          await self.session.log(
+              f"submit_smoke: mid-run FAIL round {smoke_repairs}/{SUBMIT_SMOKE_MAX_REPAIRS}"
+          )
+          self.messages[-1]["content"] += (
+              f"\n[SUBMIT_SMOKE REPAIR {smoke_repairs}/{SUBMIT_SMOKE_MAX_REPAIRS}]\n"
+              f"{smoke_msg}\nFix this execution/validation failure immediately"
+              " so your submitted script executes cleanly."
+          )
       if self._pending_images:
         imgs = list(self._pending_images)
         self._pending_images.clear()
@@ -2333,10 +2989,13 @@ class Agent:
     left = self.session.time_left()
     if left is not None and left < self.finish_margin + 20:
       return ""
+    skip_helpers = (
+        "1" if (verify_loop_enabled() or submit_smoke_enabled()) else "0"
+    )
     cmd = (
         "python3 -c "
         f"{shlex.quote(EXIT_INVENTORY_SCRIPT)} "
-        f"{shlex.quote(self.session.workdir)} {int(start_epoch)}"
+        f"{shlex.quote(self.session.workdir)} {int(start_epoch)} {skip_helpers}"
     )
     try:
       result = await self.session.exec(cmd, EXIT_INVENTORY_TIMEOUT_SEC)
@@ -2350,6 +3009,150 @@ class Agent:
     if len(out) > EXIT_INVENTORY_MAX_CHARS:
       return out[: EXIT_INVENTORY_MAX_CHARS - 20] + "\n[... truncated ...]"
     return out
+
+  async def check_output_presence(self, start_epoch: int) -> bool | None:
+    """Checks whether any created/updated deliverable exists in output dirs."""
+    if not submit_smoke_enabled() or not hasattr(self.session, "exec"):
+      return None
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 15:
+      return None
+    cmd = (
+        "python3 -c "
+        f"{shlex.quote(SUBMIT_SMOKE_CHECK_SCRIPT)} "
+        f"{shlex.quote(self.session.workdir)} {int(start_epoch)}"
+    )
+    try:
+      result = await self.session.exec(cmd, 12)
+    except Exception:  # pylint: disable=broad-exception-caught
+      return None
+    if (
+        not isinstance(result, dict)
+        or result.get("timed_out")
+        or result.get("exit_code") != 0
+    ):
+      return None
+    out = (result.get("output") or "").strip()
+    if not out:
+      return None
+    try:
+      data = json.loads(out.splitlines()[-1])
+    except Exception:  # pylint: disable=broad-exception-caught
+      return None
+    if not isinstance(data, dict) or "has_output" not in data:
+      return None
+    return bool(data["has_output"])
+
+  async def run_submit_smoke(self, start_epoch: int) -> tuple[str, str]:
+    """Executes submitted executable deliverables inside the task container."""
+    if not submit_smoke_enabled() or not hasattr(self.session, "exec"):
+      return ("none", "")
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 20:
+      return ("none", "")
+    cmd = (
+        "python3 -c "
+        f"{shlex.quote(SUBMIT_SMOKE_RUN_SCRIPT)} "
+        f"{shlex.quote(self.session.workdir)} {int(start_epoch)}"
+    )
+    try:
+      result = await self.session.exec(cmd, SUBMIT_SMOKE_TIMEOUT_SEC)
+    except Exception:  # pylint: disable=broad-exception-caught
+      return ("none", "")
+    if not isinstance(result, dict):
+      return ("none", "")
+    if result.get("timed_out"):
+      return (
+          "fail",
+          f"Executable smoke timed out after {SUBMIT_SMOKE_TIMEOUT_SEC}s.",
+      )
+    out = (result.get("output") or "").strip()
+    if not out or result.get("exit_code") != 0:
+      return ("none", "")
+    try:
+      data = json.loads(out.splitlines()[-1])
+    except Exception:  # pylint: disable=broad-exception-caught
+      return ("none", "")
+    status = str(data.get("status") or "none")
+    if status == "none":
+      return ("none", "")
+    target = str(data.get("target") or "")
+    exit_code = data.get("exit_code", 0)
+    detail = str(data.get("detail") or "").strip()
+    msg = f"Target: {target} (exit_code={exit_code})"
+    if detail:
+      msg += f"\n{detail}"
+    if len(msg) > SUBMIT_SMOKE_MAX_CHARS:
+      msg = msg[: SUBMIT_SMOKE_MAX_CHARS - 20] + "\n[... truncated ...]"
+    return (status, msg)
+
+  async def run_verify_loop_check(self, start_epoch: int) -> tuple[str, str]:
+    """Runs verify.py and deterministic units/requirements checks."""
+    if not verify_loop_enabled() or not hasattr(self.session, "exec"):
+      return ("none", "")
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + 20:
+      return ("none", "")
+    cmd = (
+        "python3 -c "
+        f"{shlex.quote(VERIFY_LOOP_RUN_SCRIPT)} "
+        f"{shlex.quote(self.session.workdir)} {int(start_epoch)}"
+    )
+    try:
+      result = await self.session.exec(cmd, VERIFY_LOOP_TIMEOUT_SEC)
+    except Exception:  # pylint: disable=broad-exception-caught
+      return ("none", "")
+    if not isinstance(result, dict):
+      return ("none", "")
+    if result.get("timed_out"):
+      return (
+          "fail",
+          f"VERIFY_LOOP runner timed out after {VERIFY_LOOP_TIMEOUT_SEC}s.",
+      )
+    out = (result.get("output") or "").strip()
+    if not out or result.get("exit_code") != 0:
+      return ("none", "")
+    try:
+      data = json.loads(out.splitlines()[-1])
+    except Exception:  # pylint: disable=broad-exception-caught
+      return ("none", "")
+    status = str(data.get("status") or "none")
+    lines: list[str] = []
+    if data.get("req_ok"):
+      lines.append(
+          f"requirements.json: OK ({data.get('req_count', 0)} items)"
+      )
+    else:
+      lines.append(
+          "requirements.json: MISSING/INVALID"
+          f" ({data.get('req_err') or 'not found'})"
+      )
+    if not data.get("verify_found"):
+      lines.append("verify.py: NOT FOUND in created/updated files")
+    else:
+      v_path = data.get("verify_path") or "verify.py"
+      v_exit = data.get("exit_code", 1)
+      v_pass = data.get("pass_count", 0)
+      v_fail = data.get("fail_count", 0)
+      lines.append(
+          f"verify.py ({v_path}): exit_code={v_exit}, PASS={v_pass},"
+          f" FAIL={v_fail}"
+      )
+      out_tail = str(data.get("output_tail") or "").strip()
+      if out_tail and (
+          v_exit != 0 or v_fail > 0 or (v_pass == 0 and v_fail == 0)
+      ):
+        lines.append(f"verify.py output:\n{out_tail}")
+    units_issues = data.get("units_issues") or []
+    if units_issues:
+      lines.append(
+          "Units sanity issues:\n"
+          + "\n".join(f"- {issue}" for issue in units_issues)
+      )
+    msg = "\n".join(lines)
+    if len(msg) > VERIFY_LOOP_MAX_CHARS:
+      msg = msg[: VERIFY_LOOP_MAX_CHARS - 20] + "\n[... truncated ...]"
+    return (status, msg)
 
   async def write_file(
       self, path: str, content: str, append: bool = False
